@@ -21,7 +21,7 @@ CI provides downloadable APK artifacts, not production-signed releases; ephemera
 CI signing keys can require uninstalling an earlier CI APK before installation.
 
 For a local SDK/NDK installation, install Rust 1.95, the `aarch64-linux-android`
-Rust target, Java 17, SDK platform 36, build-tools 36.0.0, and NDK 28.2.13676358.
+Rust target, Java 17, SDK platform 36, build-tools 36.0.0, and NDK 30.0.16248370.
 Set `ANDROID_HOME`, then run `bash scripts/build-android.sh`.
 
 Checks:

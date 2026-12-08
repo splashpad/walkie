@@ -1,7 +1,7 @@
 FROM rust:1.95-bookworm
 
 ARG ANDROID_COMMANDLINE_TOOLS=13114758
-ARG ANDROID_NDK_VERSION=28.2.13676358
+ARG ANDROID_NDK_VERSION=30.0.16248370
 ENV ANDROID_HOME=/opt/android-sdk
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
@@ -19,7 +19,7 @@ RUN mkdir -p "$ANDROID_HOME/cmdline-tools" \
     && yes | sdkmanager --licenses >/dev/null
 RUN sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;${ANDROID_NDK_VERSION}" \
     && rustup target add aarch64-linux-android
-ENV ANDROID_NDK_HOME=/opt/android-sdk/ndk/28.2.13676358
+ENV ANDROID_NDK_HOME=/opt/android-sdk/ndk/30.0.16248370
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup component add rustfmt && rustup target add x86_64-linux-android

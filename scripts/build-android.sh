@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK installation}"
-: "${ANDROID_NDK_HOME:=$ANDROID_HOME/ndk/28.2.13676358}"
+: "${ANDROID_NDK_HOME:=$ANDROID_HOME/ndk/30.0.16248370}"
 case "$(uname -s)" in
   Linux) ndk_host=linux-x86_64 ;;
   Darwin) ndk_host=darwin-x86_64 ;;
