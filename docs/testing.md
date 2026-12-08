@@ -58,6 +58,21 @@ APK handoff notes must distinguish emulator tests from physical-phone audio test
 - Swipe the channel strip to both ends. Check full top/bottom rounded corners and
   no vertical drift or scrollbar gutter.
 
+### Keyboard implementation
+
+The client pins Slint 1.19.1. Older versions have known Android input/inset
+issues: [upstream issue 11810](https://github.com/slint-ui/slint/issues/11810)
+and [caret visibility fix 14707](https://github.com/slint-ui/slint/pull/14707).
+The 1.19.1 Android backend also dispatches insets outside keyboard animations and
+attaches its animation callback to the input view, not the decor root (which can
+prevent IME rendering on some Android variants).
+
+The root Flickable gives every input a scrollable ancestor for Slint's automatic
+focus/caret visibility handling. Keyboard geometry also reduces the main layout's
+height so the chat composer stays above the keyboard without moving the header in
+the normal case. Sign-in and parent forms have their own scroll areas. See the
+[Slint mobile layout guidance](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/general/).
+
 ## Channels and participant UI
 
 - Create, rename, reorder, archive and restore text/voice channels in the dashboard.

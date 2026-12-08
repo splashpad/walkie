@@ -21,13 +21,13 @@ uuid = { version = "1", features = ["v4"] }
 walkie-voice = { path = "../walkie-voice" }
 
 [target.'cfg(target_os = "android")'.dependencies]
-slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
 jni = "0.21"
 android_logger = "0.15"
 log = "0.4"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 
 [build-dependencies]
-slint-build = "=1.15.1"
+slint-build = "=1.19.1"
