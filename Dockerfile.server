@@ -1,0 +1,11 @@
+FROM python:3.13-alpine
+RUN addgroup -S walkie && adduser -S -G walkie walkie && mkdir /data && chown walkie:walkie /data
+WORKDIR /app
+COPY --chmod=644 server/walkie_server.py /app/walkie_server.py
+COPY --chmod=644 server/invite_words.py /app/invite_words.py
+COPY --chmod=644 server/admin_auth.py /app/admin_auth.py
+COPY --chmod=755 server/web /app/web
+USER walkie
+ENV WALKIE_HOST=0.0.0.0 WALKIE_PORT=8787 WALKIE_DB=/data/walkie.sqlite3
+EXPOSE 8787
+CMD ["python", "/app/walkie_server.py"]

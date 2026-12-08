@@ -1,0 +1,8 @@
+# Build scripts/Dockerfile.android as walkie-android first.
+FROM walkie-android
+RUN rustup target add x86_64-linux-android
+RUN sdkmanager emulator "system-images;android-35;google_apis;x86_64"
+RUN echo no | avdmanager create avd --name walkie-test \
+    --package "system-images;android-35;google_apis;x86_64" --device pixel_6
+RUN apt-get update && apt-get install -y --no-install-recommends libx11-xcb1 libpulse0 \
+    && rm -rf /var/lib/apt/lists/*

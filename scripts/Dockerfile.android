@@ -1,0 +1,27 @@
+FROM rust:1.95-bookworm
+
+ARG ANDROID_COMMANDLINE_TOOLS=13114758
+ARG ANDROID_NDK_VERSION=28.2.13676358
+ENV ANDROID_HOME=/opt/android-sdk
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV PATH="/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-17-jdk-headless unzip curl ca-certificates python3 pkg-config \
+    libfontconfig1-dev libxkbcommon-dev libwayland-dev libudev-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p "$ANDROID_HOME/cmdline-tools" \
+    && curl -fL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_COMMANDLINE_TOOLS}_latest.zip" -o /tmp/android-tools.zip \
+    && unzip -q /tmp/android-tools.zip -d "$ANDROID_HOME/cmdline-tools" \
+    && mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest" \
+    && rm /tmp/android-tools.zip \
+    && yes | sdkmanager --licenses >/dev/null
+RUN sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;${ANDROID_NDK_VERSION}" \
+    && rustup target add aarch64-linux-android
+ENV ANDROID_NDK_HOME=/opt/android-sdk/ndk/28.2.13676358
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup component add rustfmt && rustup target add x86_64-linux-android
+WORKDIR /workspace
+CMD ["bash", "scripts/build-android.sh"]

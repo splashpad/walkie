@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Walkie · Your clubhouse</title><link rel="stylesheet" href="/admin/style.css"><script src="/admin/app.js" defer></script></head>
+<body>
+<header><a class="brand" href="/admin/"><span class="logo">w</span><span>walkie<small>THE GOOD COMPANY CLUB</small></span></a><span class="tag">Parent space</span></header>
+<main>
+<section id="login" class="login card"><p class="eyebrow">A LITTLE CARE GOES A LONG WAY</p><h1>Your clubhouse.<br>Your rules.</h1><p class="muted">Manage the places and people that make it feel like home.</p><form id="login-form"><label for="password">Parent password</label><input id="password" type="password" autocomplete="current-password" required maxlength="256"><button type="submit">Open the clubhouse →</button></form><p class="muted small">This password is separate from your family's invitation codes. Sessions lock after 30 minutes of inactivity.</p></section>
+<div id="dashboard" hidden>
+<div class="heading"><div><p class="eyebrow">MAKE ROOM FOR YOUR PEOPLE</p><h1>The clubhouse</h1></div><div class="actions"><button id="refresh" class="secondary">Refresh</button><button id="logout" class="secondary">Sign out</button></div></div>
+<div id="stats" class="stats"></div>
+<nav aria-label="Management sections"><button data-tab="channels" class="active">Channels</button><button data-tab="members">People</button><button data-tab="invites">Invitations</button><button data-tab="messages">Messages</button></nav>
+<section id="channels" class="panel"><div class="section-title"><h2>Places to hang out</h2><p class="muted">Changes appear in connected apps automatically.</p></div><form id="channel-form" class="card form-row"><label>Channel name<input id="channel-name" maxlength="32" placeholder="Homework club" required></label><label>Type<select id="channel-kind"><option value="text">Text chat</option><option value="voice">Voice room</option></select></label><button type="submit">Add channel</button></form><div id="channel-list" class="list"></div><p class="muted small">Archiving hides a channel but keeps its history. Existing voice grants may last up to five minutes. Channel type cannot be changed.</p></section>
+<section id="members" class="panel" hidden><h2>Your people</h2><p class="muted">Registered members, not live presence. Removing access stops chat immediately and new voice grants; existing voice access expires within five minutes.</p><div id="member-list" class="list"></div></section>
+<section id="invites" class="panel" hidden><div class="section-title"><h2>A place for one more</h2><button id="create-invite">Create invitation</button></div><div id="new-invite" class="card invitation" hidden><p class="eyebrow">SHARE PRIVATELY · ONE PERSON ONLY</p><output id="invite-phrase"></output><button id="copy-invite" class="secondary">Copy phrase</button><p id="invite-expiry" class="muted"></p></div><p class="muted">Four familiar words. Valid for 48 hours, usable once. Only the newest phrase is shown here; older phrases cannot be recovered.</p><div id="invite-list" class="list"></div></section>
+<section id="messages" class="panel" hidden><div class="section-title"><h2>Keep it kind</h2><label>Channel<select id="message-channel"><option value="">All channels</option></select></label></div><p class="muted">Latest 200 non-deleted messages across all channels, including archived rooms. Removing a message cannot be undone here.</p><div id="message-list" class="list"></div></section>
+</div>
+<p id="notice" role="status" aria-live="polite"></p>
+</main><footer>SMALL CIRCLES. BIG ADVENTURES.</footer>
+</body></html>

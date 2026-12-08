@@ -1,0 +1,75 @@
+# Testing checklist
+
+Use a private network / VPN and a self-hosted server with trusted HTTPS. Run tests against isolated data on a development machine, not a live family server.
+
+## Android smoke test
+
+1. Install the ARM64 APK. Keep the VPN connected if using the private
+   server. The server field is editable; no account or server secret is baked
+   into the APK.
+2. Enter a nickname and a single-use invitation. An invalid/used invitation must
+   fail, not silently create an account. The owner may use their admin token in
+   the invite field for parent management.
+3. Send text in general and gaming; check it from a second account/device. Rapid
+   taps must not duplicate the message. Force-stop/reopen and verify the account
+   and cached messages return.
+4. Disconnect the network. Sending must retain the draft and show failure. The
+   same pending message retains its idempotency key through retries/restarts.
+   Restore unsent recovers its original text; Discard retry drops the retry, not
+   a message that may already have reached the server.
+5. Join voice; grant microphone permission when prompted, then join again.
+   Microphone must start muted. Turn it on and confirm a second participant can
+   hear you; check both directions with headphones.
+6. Mute and leave. Background the app while connected and verify audio stops.
+   Rejoin after returning. Voice is foreground-only, not a background call.
+7. Parent: create an invite, use it once, and remove a disposable member. That
+   member must lose API access. Previously issued voice grants expire within
+   five minutes; the app also disconnects on the next failed membership poll.
+8. Sign out, force-stop/reopen, and verify the app stays signed out.
+
+## Current limits
+
+- Server-managed text and voice channels; all approved members share active channels.
+- Latest 100 messages cached; no history pagination, reactions, attachments,
+  push notifications, video or screen sharing yet.
+- Member count means registered members, not currently-online presence.
+- Native PCM voice uses more bandwidth than Opus (about256kbps per active speaker
+  before overhead). Device acoustic echo cancellation is attempted when available;
+  headphones are preferred until real-device audio is validated.
+- Room authorization refresh currently reconnects/remutes after about4 minutes.
+- Text and media are transport encrypted, not end-to-end encrypted against the
+  server operator. These checks are not a security certification.
+
+## Verification layers
+
+Server integration tests use real HTTP and persistent SQLite. Rust tests cover
+URL validation and MoQ frame handling; opt-in relay tests exchange frames between
+two actual clients over trusted TLS/QUIC and verify invalid JWT rejection. Those
+tests are not a substitute for Android launch and microphone/speaker validation.
+APK handoff notes must distinguish emulator tests from physical-phone audio tests.
+
+## Keyboard and small-screen layout
+
+- Use an emulator/device with a real software keyboard (ATD images may omit one).
+- Focus the chat composer, type a draft, and confirm the complete field and Send
+  button stay above the keyboard. Dismiss/reopen it and verify the draft remains.
+- Test each onboarding field and the parent member-ID field; the forms must scroll
+  to keep the focused input reachable on a short screen and in landscape.
+- Swipe the channel strip to both ends. Check full top/bottom rounded corners and
+  no vertical drift or scrollbar gutter.
+
+## Channels and participant UI
+
+- Create, rename, reorder, archive and restore text/voice channels in the dashboard.
+  Confirm clients update, history is retained, and selection falls back when needed.
+- Confirm the channel strip swipes horizontally without a visible scrollbar.
+- Join a custom voice room with two controlled accounts. Check initials, names,
+  initial mute state, speaking indicators, departure and reconnect behavior.
+- Archive an active voice room; confirm capture stops and the selection changes.
+- Verify browser login/logout, cookie flags, Origin/CSRF rejection, invitation
+  expiry, session expiry and request throttling using the automated server tests.
+- Use synthetic names/messages and example hostnames in documentation captures.
+
+Record the commit, commands and observed results for each release. Distinguish
+source checks, emulator checks and physical-device acceptance; an older test run
+is not evidence that a new APK passed. See the [release checklist](releasing.md).

@@ -1,0 +1,27 @@
+services:
+  walkie:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    restart: unless-stopped
+    environment:
+      WALKIE_ADMIN_TOKEN: ${WALKIE_ADMIN_TOKEN:?Set a random admin token of at least 32 characters}
+      WALKIE_INVITE: ${WALKIE_INVITE:?Set a random single-use bootstrap invite of at least 16 characters}
+      WALKIE_WEB_PASSWORD_HASH: ${WALKIE_WEB_PASSWORD_HASH:-}
+      WALKIE_PUBLIC_ORIGIN: ${WALKIE_PUBLIC_ORIGIN:-}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - walkie-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  walkie-data:

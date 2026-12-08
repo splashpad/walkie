@@ -1,0 +1,46 @@
+name: Android APK
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free unused hosted-runner toolchains
+        # The container supplies Android and Java; these host SDKs are unused.
+        # Only remove preinstalled tools on this disposable GitHub runner.
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - name: Build Android toolchain image
+        run: docker build -t walkie-android -f scripts/Dockerfile.android .
+      - name: Test server and Rust, then build APK
+        run: |
+          df -h /
+          docker run --rm \
+            -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
+            -v "$PWD:/workspace" walkie-android bash -euc '
+              python3 -m unittest discover -s server -p "test_*.py"
+              cargo test --locked --workspace
+              # Native tests are complete; Android uses the separate release profile.
+              cargo clean --profile dev
+              df -h /workspace
+              bash scripts/build-android.sh
+              df -h /workspace
+            '
+      - name: Report remaining disk space
+        if: always()
+        run: df -h /
+      - uses: actions/upload-artifact@v4
+        with:
+          name: walkie-arm64-debug
+          path: artifacts/walkie-arm64-debug.apk
+          if-no-files-found: error

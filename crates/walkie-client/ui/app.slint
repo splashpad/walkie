@@ -1,0 +1,237 @@
+import { LineEdit, ScrollView, Button, Palette } from "std-widgets.slint";
+
+export struct ChatMessage { author: string, body: string, time: string, mine: bool }
+export struct VoiceParticipant { name: string, initials: string, muted: bool, speaking: bool, detail: string }
+export struct ChatChannel { id: string, name: string, kind: string }
+
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+    height: 42px; border-radius: 10px;
+    background: active ? #c8f277 : #26363e;
+    Text { text: root.label; color: root.active ? #18232a : #c5d0d4; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component Entry inherits Rectangle {
+    in-out property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <InputType> input-type: InputType.text;
+    callback accepted;
+    height: 56px; horizontal-stretch: 1;
+    forward-focus: edit;
+    edit := LineEdit {
+        width: parent.width; height: parent.height;
+        text <=> root.text; enabled: root.enabled; read-only: root.read-only;
+        input-type: root.input-type; accessible-placeholder-text: root.hint;
+        accepted => { root.accepted(); }
+    }
+    if root.text == "": Text {
+        text: root.hint; x: 16px; width: parent.width - 56px; height: parent.height;
+        color: #a3b5bc; font-size: 14px; vertical-alignment: center;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Walkie";
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    preferred-width: 420px; preferred-height: 820px;
+    background: #142128;
+    default-font-family: "sans-serif";
+    in-out property <bool> connected: false;
+    in-out property <bool> busy: false;
+    in-out property <string> server-url: "";
+    in-out property <string> invite;
+    in-out property <string> display-name;
+    in-out property <string> status: "";
+    in-out property <string> channel: "general";
+    in-out property <string> channel-name;
+    in-out property <string> channel-kind;
+    in-out property <[ChatChannel]> channels;
+    in-out property <string> draft;
+    in-out property <bool> has-pending;
+    in-out property <string> members-label;
+    in-out property <string> self-name;
+    in-out property <bool> is-parent;
+    in-out property <bool> settings: false;
+    in-out property <string> new-invite;
+    in-out property <string> revoke-id;
+    in-out property <string> member-list;
+    in-out property <[ChatMessage]> messages;
+    in-out property <[VoiceParticipant]> participants;
+    in-out property <bool> in-voice: false;
+    in-out property <bool> mic-on: false;
+    in-out property <string> voice-status: "Microphone starts muted.";
+    callback join(string, string, string);
+    callback send(string);
+    callback restore-pending;
+    callback discard-pending;
+    callback select-channel(string);
+    callback sign-out;
+    callback make-invite;
+    callback revoke(string);
+    callback toggle-voice;
+    callback toggle-mic;
+
+    // Keyboard geometry is reported in window coordinates by the mobile backend.
+    private property <bool> keyboard-visible: root.virtual-keyboard-size.height > 0px;
+    private property <length> content-height: root.keyboard-visible
+        ? min(root.height, max(0px, root.virtual-keyboard-position.y)) : root.height;
+    VerticalLayout {
+        width: root.width;
+        height: root.content-height;
+        // Keep controls inside Android's live safe area (bars, cutouts, rotation).
+        padding-left: 24px + root.safe-area-insets.left;
+        padding-right: 24px + root.safe-area-insets.right;
+        padding-top: 24px + root.safe-area-insets.top;
+        padding-bottom: root.keyboard-visible ? 8px : 24px + root.safe-area-insets.bottom;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle { width: 43px; height: 43px; background: #c8f277; border-radius: 14px;
+                Text { text: "w"; font-size: 31px; font-weight: 900; color: #142128; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            VerticalLayout { spacing: 1px;
+                Text { text: "walkie"; color: #f4f6ee; font-size: 26px; font-weight: 700; }
+            }
+            if root.connected: Rectangle { width: 44px; height: 44px; border-radius: 14px; background: #26363e;
+                Text { text: root.settings ? "<" : "•••"; color: #c8f277; font-size: 21px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.settings = !root.settings; } }
+            }
+        }
+        if !root.connected: ScrollView {
+            min-height: 0px;
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: 20px;
+                Rectangle { vertical-stretch: 1; }
+                Text { text: "Join a server"; color: #f4f6ee; font-size: 35px; font-weight: 800; }
+                Text { text: "Server"; color: #c8f277; font-size: 10px; font-weight: 700; }
+                Entry { text <=> root.server-url; hint: "https://walkie.example.com"; enabled: !root.busy; }
+                Entry { text <=> root.display-name; hint: "Nickname"; enabled: !root.busy; }
+                Entry { text <=> root.invite; hint: "Invite code"; input-type: password; enabled: !root.busy; }
+                Pill { label: root.busy ? "Connecting…" : "Join"; active: true; clicked => { if !root.busy { root.join(root.server-url, root.display-name, root.invite); } } }
+                if root.status != "": Text { text: root.status; color: #bac9ce; wrap: word-wrap; font-size: 12px; }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        if root.connected && root.settings: ScrollView {
+            min-height: 0px;
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: 14px;
+                Text { text: "Settings"; color: #f4f6ee; font-size: 27px; font-weight: 700; }
+                Text { text: "Signed in as " + root.self-name; color: #a3b5bc; }
+                Text { text: root.server-url; color: #8ba0aa; wrap: word-wrap; font-size: 12px; }
+                if root.is-parent: VerticalLayout {
+                    spacing: 12px;
+                    Text { text: "Parent controls"; color: #c8f277; font-size: 11px; }
+                    Pill { label: "Create invite"; active: true; clicked => { root.make-invite(); } }
+                    Entry { text: root.new-invite; read-only: true; hint: "New invite"; }
+                    Text { text: "Members (ID · nickname)"; color: #a3b5bc; font-size: 12px; }
+                    ScrollView { height: 120px; Text { text: root.member-list; color: #f4f6ee; wrap: word-wrap; font-size: 12px; } }
+                    Entry { text <=> root.revoke-id; hint: "Member ID to remove"; }
+                    Button { text: "Remove member"; clicked => { root.revoke(root.revoke-id); } }
+                }
+                if root.status != "": Text { text: root.status; color: #a3b5bc; wrap: word-wrap; font-size: 12px; }
+                Rectangle { vertical-stretch: 1; }
+                Text { text: "Voice requires the app to stay open."; color: #8ba0aa; font-size: 12px; }
+                Pill { label: "Sign out"; clicked => { root.sign-out(); } }
+            }
+        }
+        if root.connected && !root.settings: VerticalLayout {
+            spacing: 14px;
+            if root.channels.length > 0: Flickable {
+                // No themed scrollbar gutters: keep every 42px pill inside the clip.
+                height: 46px;
+                viewport-height: self.height;
+                viewport-width: max(self.width, root.channels.length * 148px - 8px);
+                HorizontalLayout { spacing: 8px; padding-top: 2px; padding-bottom: 2px; alignment: start;
+                    for room in root.channels: Pill {
+                        width: 140px; horizontal-stretch: 0;
+                        label: (room.kind == "text" ? "# " : "voice · ") + room.name;
+                        active: root.channel == room.id;
+                        clicked => { root.select-channel(room.id); }
+                    }
+                }
+            }
+            if root.channels.length == 0: VerticalLayout {
+                spacing: 18px;
+                Text { text: "No channels yet"; color: #f4f6ee; font-size: 26px; wrap: word-wrap; }
+                Text { text: "An admin can add channels."; color: #a3b5bc; wrap: word-wrap; }
+                if root.status != "": Text { text: root.status; color: #8ba0aa; wrap: word-wrap; }
+                if root.has-pending: Button { text: "Discard unsent retry"; clicked => { root.discard-pending(); } }
+                Rectangle { vertical-stretch: 1; }
+            }
+            if root.channel-kind == "text": VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    Text { text: "# " + root.channel-name; color: #f4f6ee; font-size: 23px; font-weight: 700; overflow: elide; }
+                    Text { text: root.members-label; color: #8ba0aa; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; }
+                }
+                chat-scroll := ScrollView {
+                    min-height: 0px;
+                    viewport-y: min(0px, self.visible-height - self.viewport-height);
+                    VerticalLayout { padding: 0px; spacing: 12px; alignment: start;
+                        if root.messages.length == 0: Text { text: "No messages yet"; color: #8098a3; font-size: 16px; wrap: word-wrap; }
+                        for message in root.messages: Rectangle {
+                            vertical-stretch: 0;
+                            background: message.mine ? #2a403c : #20313a;
+                            border-radius: 10px;
+                            VerticalLayout { padding: 15px; spacing: 6px;
+                                HorizontalLayout {
+                                    Text { text: message.author; color: message.mine ? #c8f277 : #8bd6e2; font-size: 12px; font-weight: 700; }
+                                    Text { text: message.time; color: #77919b; font-size: 10px; horizontal-alignment: right; }
+                                }
+                                Text { text: message.body; color: #edf2ed; font-size: 16px; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                }
+                if root.status != "": Text { text: root.status; color: #8ba0aa; font-size: 11px; wrap: word-wrap; }
+                if root.has-pending: HorizontalLayout { spacing: 8px;
+                    Button { text: "Restore unsent"; enabled: !root.busy; clicked => { root.restore-pending(); } }
+                    Button { text: "Discard retry"; enabled: !root.busy; clicked => { root.discard-pending(); } }
+                }
+                HorizontalLayout { spacing: 8px;
+                    Entry { text <=> root.draft; hint: "Message…"; accepted => { if root.draft != "" { root.send(root.draft); } } }
+                    Pill { width: 62px; label: "Send"; active: true; clicked => { if root.draft != "" { root.send(root.draft); } } }
+                }
+            }
+            if root.channel-kind == "voice": VerticalLayout {
+                spacing: 22px;
+                Text { text: root.channel-name; color: #f4f6ee; font-size: 26px; font-weight: 700; overflow: elide; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout { spacing: 12px; padding: 4px; alignment: start;
+                        if !root.in-voice: Text { text: "Join to see who's here"; color: #8ba0aa; font-size: 14px; horizontal-alignment: center; }
+                        for person in root.participants: Rectangle {
+                            height: 76px; background: #20313a; border-radius: 10px;
+                            HorizontalLayout { padding: 12px; spacing: 14px;
+                                Rectangle {
+                                    width: 52px; height: 52px; border-radius: 26px;
+                                    background: #2a403c;
+                                    border-width: person.speaking ? 3px : 1px;
+                                    border-color: person.speaking ? #c8f277 : #52666b;
+                                    Text { text: person.initials; color: #c8f277; font-size: 20px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                VerticalLayout { spacing: 4px; alignment: center;
+                                    Text { text: person.name; color: #edf2ed; font-size: 16px; overflow: elide; }
+                                    Text { text: person.detail; color: person.speaking ? #c8f277 : #8ba0aa; font-size: 12px; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text { text: root.voice-status; color: #bac9ce; wrap: word-wrap; horizontal-alignment: center; font-size: 14px; }
+                if root.in-voice: Pill { label: root.mic-on ? "Mute mic" : "Unmute mic"; active: root.mic-on; clicked => { root.toggle-mic(); } }
+                Pill { label: root.in-voice ? "Leave voice" : "Join voice"; active: !root.in-voice; clicked => { root.toggle-voice(); } }
+            }
+        }
+    }
+}

@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Walkie family server. Python 3.11+, no third-party dependencies."""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from invite_words import WORDS
+from admin_auth import WebAuth, AuthError, COOKIE, MAX_AGE
+
+INVITE_LIFETIME = 48 * 60 * 60
+
+
+def phrase_digest(value):
+    words = re.split(r'[\s-]+', value.strip().lower())
+    if len(words) != 4 or any(word not in WORDS for word in words):
+        return None
+    return digest('phrase:' + '-'.join(words))
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
+
+
+class Store:
+    def __init__(self, path, admin_token, invite=None, relay_url=None, moq_key=None):
+        if len(admin_token) < 32:
+            raise ValueError('WALKIE_ADMIN_TOKEN must contain at least 32 characters')
+        if invite is not None and len(invite) < 16:
+            raise ValueError('WALKIE_INVITE must contain at least 16 characters')
+        self.relay_url, self.moq_key = relay_url, moq_key
+        if bool(relay_url) != bool(moq_key):
+            raise ValueError('Configure both MoQ relay URL and signing key')
+        if relay_url:
+            url = urlsplit(relay_url)
+            if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment or not url.path.strip('/'):
+                raise ValueError('MoQ relay URL must be HTTPS with a room namespace path and no credentials/query')
+            if any(part in ('.', '..', '') for part in url.path.strip('/').split('/')) or '%' in url.path:
+                raise ValueError('MoQ namespace must be a simple path without escapes')
+            self.moq_root = url.path.strip('/')
+            if moq_key.get('kty') != 'oct' or moq_key.get('alg') != 'HS256':
+                raise ValueError('MoQ key must be an HS256 oct JWK')
+            try:
+                self.moq_secret = base64.urlsafe_b64decode(moq_key['k'] + '=' * (-len(moq_key['k']) % 4))
+            except (KeyError, ValueError):
+                raise ValueError('Invalid MoQ JWK key')
+            if len(self.moq_secret) < 32:
+                raise ValueError('MoQ signing key must have at least 32 bytes')
+        self.admin_hash = digest(admin_token)
+        self.lock = threading.RLock()
+        self.join_attempts = []
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript('''
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY,name TEXT NOT NULL,role TEXT NOT NULL,token_hash TEXT UNIQUE,revoked INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY,used INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,channel_id TEXT NOT NULL,member_id TEXT NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL,client_id TEXT NOT NULL,UNIQUE(member_id,client_id));
+        INSERT OR IGNORE INTO members(id,name,role) VALUES ('parent','Parent','admin');
+        CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,name TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('text','voice')),position INTEGER NOT NULL,archived INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO channels(id,name,kind,position) VALUES ('general','General','text',0),('gaming','Gaming','text',1),('voice','Voice','voice',2);
+        ''')
+        columns = {row['name'] for row in self.db.execute('PRAGMA table_info(messages)')}
+        if 'deleted' not in columns:
+            self.db.execute('ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0')
+        invite_columns = {row['name'] for row in self.db.execute('PRAGMA table_info(invites)')}
+        if 'expires_at' not in invite_columns:
+            self.db.execute('ALTER TABLE invites ADD COLUMN expires_at INTEGER')
+        if 'created_at' not in invite_columns:
+            self.db.execute('ALTER TABLE invites ADD COLUMN created_at INTEGER')
+        if 'revoked' not in invite_columns:
+            self.db.execute('ALTER TABLE invites ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0')
+        if invite:
+            self.db.execute('INSERT OR IGNORE INTO invites(hash) VALUES (?)', (digest(invite),))
+        self.db.commit()
+
+    def auth(self, token):
+        if not token or len(token) > 512:
+            raise ApiError(401, 'Authentication required')
+        if hmac.compare_digest(digest(token), self.admin_hash):
+            return {'id': 'parent', 'name': 'Parent', 'role': 'admin'}
+        row = self.db.execute('SELECT id,name,role FROM members WHERE token_hash=? AND revoked=0', (digest(token),)).fetchone()
+        if row is None:
+            raise ApiError(401, 'Invalid or revoked token')
+        return dict(row)
+
+    def message(self, row):
+        return {k: row[k] for k in ('id', 'channel_id', 'member_id', 'name', 'body', 'created_at')}
+
+    def dispatch(self, method, path, token, data):
+        with self.lock:
+            if method == 'POST' and path == '/api/join':
+                # Global bound works behind reverse proxies without trusting spoofed IP headers.
+                now = time.monotonic()
+                self.join_attempts = [t for t in self.join_attempts if t > now - 60]
+                if len(self.join_attempts) >= 30:
+                    raise ApiError(429, 'Too many join attempts. Please wait one minute.')
+                self.join_attempts.append(now)
+            with self.db:
+                return self._dispatch(method, path, token, data)
+
+    def dispatch_web(self, method, path, data):
+        # Only Handler's cookie+CSRF-authenticated admin route calls this method.
+        with self.lock, self.db:
+            return self._dispatch(method, path, '', data, web_admin=True)
+
+    def channels(self, include_archived=False):
+        return [dict(r) for r in self.db.execute('SELECT id,name,kind,position,archived FROM channels ' + ('' if include_archived else 'WHERE archived=0 ') + 'ORDER BY position,id')]
+
+    def _dispatch(self, method, path, token, data, web_admin=False):
+        if method == 'GET' and path == '/health':
+            return {'ok': True, 'service': 'walkie', 'api_version': 1}
+        if method == 'POST' and path == '/api/join':
+            invite = string(data, 'invite', 512)
+            name = string(data, 'name', 32)
+            # Legacy random codes remain exact/case-sensitive. Only phrase hashes normalize.
+            row = self.db.execute('SELECT hash FROM invites WHERE hash IN (?,?) AND used=0 AND revoked=0 AND (expires_at IS NULL OR expires_at>?) LIMIT 1',
+                                  (digest(invite), phrase_digest(invite), int(time.time()))).fetchone()
+            updated = self.db.execute('UPDATE invites SET used=1 WHERE hash=? AND used=0', (row['hash'] if row else '',))
+            if updated.rowcount != 1:
+                raise ApiError(403, 'Invalid or used invitation')
+            member_id, new_token = secrets.token_hex(12), secrets.token_urlsafe(32)
+            self.db.execute('INSERT INTO members(id,name,role,token_hash) VALUES (?,?,?,?)', (member_id, name, 'member', digest(new_token)))
+            return {'token': new_token, 'member': {'id': member_id, 'name': name, 'role': 'member'}}
+        member = {'id': 'parent', 'name': 'Parent', 'role': 'admin'} if web_admin else self.auth(token)
+        if method == 'POST' and path == '/api/voice/join':
+            channel_id = string(data, 'channel_id', 32)
+            channel = self.db.execute("SELECT id FROM channels WHERE id=? AND kind='voice' AND archived=0", (channel_id,)).fetchone()
+            if not channel:
+                raise ApiError(400, 'Unknown voice channel')
+            if not self.relay_url:
+                raise ApiError(503, 'Voice relay is not configured on this server')
+            now = int(time.time())
+            identity = member['id'] + '-' + secrets.token_hex(8)
+            header = {'alg': 'HS256', 'typ': 'JWT'}
+            if self.moq_key.get('kid'):
+                header['kid'] = self.moq_key['kid']
+            # Keep the legacy voice namespace compatible; other rooms are siblings,
+            # never descendants which an old default-room grant could subscribe to.
+            root = self.moq_root if channel_id == 'voice' else self.moq_root.rpartition('/')[0] + '/walkie-channels/' + channel_id
+            root = root.lstrip('/')
+            claims = {'root': root, 'put': [identity], 'get': [''], 'iat': now, 'exp': now + 300}
+            unsigned = b64(json.dumps(header, separators=(',', ':')).encode()) + '.' + b64(json.dumps(claims, separators=(',', ':')).encode())
+            jwt = unsigned + '.' + b64(hmac.new(self.moq_secret, unsigned.encode(), hashlib.sha256).digest())
+            relay = urlsplit(self.relay_url)
+            relay_url = relay._replace(path='/' + root).geturl()
+            return {'relay_url': relay_url, 'token': jwt, 'identity': identity, 'member_id': member['id'], 'presence_version': 1, 'expires_at': now + 300, 'room_id': channel_id}
+        if method == 'GET' and path == '/api/state':
+            messages = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id JOIN channels c ON c.id=m.channel_id WHERE m.deleted=0 AND c.archived=0 ORDER BY m.id DESC LIMIT 100').fetchall()
+            members = self.db.execute('SELECT id,name,role FROM members WHERE revoked=0 ORDER BY rowid').fetchall()
+            return {'self': member, 'channels': self.channels(), 'members': [dict(x) for x in members], 'messages': [self.message(x) for x in reversed(messages)]}
+        if method == 'POST' and path == '/api/messages':
+            channel, body, client_id = string(data, 'channel_id', 32), string(data, 'body', 2000), string(data, 'client_id', 128)
+            if not self.db.execute("SELECT id FROM channels WHERE id=? AND kind='text' AND archived=0", (channel,)).fetchone():
+                raise ApiError(400, 'Unknown text channel')
+            row = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id WHERE m.member_id=? AND m.client_id=?', (member['id'], client_id)).fetchone()
+            if row:
+                if row['deleted']:
+                    raise ApiError(410, 'Message was removed by parent')
+                if row['body'] != body or row['channel_id'] != channel:
+                    raise ApiError(409, 'client_id already used for another message')
+                return self.message(row)
+            cursor = self.db.execute('INSERT INTO messages(channel_id,member_id,body,created_at,client_id) VALUES (?,?,?,?,?)', (channel, member['id'], body, int(time.time()), client_id))
+            row = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id WHERE m.id=?', (cursor.lastrowid,)).fetchone()
+            return self.message(row)
+        if path.startswith('/api/admin/'):
+            if member['role'] != 'admin':
+                raise ApiError(403, 'Parent access required')
+            if method == 'GET' and path == '/api/admin/state':
+                messages = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id WHERE m.deleted=0 ORDER BY m.id DESC LIMIT 200').fetchall()
+                invites = [dict(r) for r in self.db.execute('SELECT rowid AS id,used,revoked,expires_at,created_at FROM invites ORDER BY rowid DESC LIMIT 100')]
+                return {'channels': self.channels(True), 'members': [dict(r) for r in self.db.execute('SELECT id,name,role,revoked FROM members ORDER BY rowid')],
+                        'invites': invites, 'messages': [self.message(r) for r in reversed(messages)], 'voice_configured': bool(self.relay_url)}
+            if method == 'POST' and path == '/api/admin/channels/create':
+                name = string(data, 'name', 32)
+                kind = data.get('kind')
+                if kind not in ('text', 'voice'):
+                    raise ApiError(400, 'Choose text or voice')
+                if self.db.execute('SELECT count(*) FROM channels').fetchone()[0] >= 100:
+                    raise ApiError(400, 'Channel limit reached (100 including archived)')
+                channel_id = 'c_' + secrets.token_hex(8)
+                position = self.db.execute('SELECT coalesce(max(position),-1)+1 FROM channels').fetchone()[0]
+                self.db.execute('INSERT INTO channels(id,name,kind,position) VALUES (?,?,?,?)', (channel_id, name, kind, position))
+                return {'id': channel_id, 'name': name, 'kind': kind, 'position': position, 'archived': 0}
+            if method == 'POST' and path == '/api/admin/channels/update':
+                channel_id = string(data, 'id', 32)
+                row = self.db.execute('SELECT * FROM channels WHERE id=?', (channel_id,)).fetchone()
+                if not row:
+                    raise ApiError(404, 'Channel not found')
+                name = string(data, 'name', 32) if 'name' in data else row['name']
+                position = data.get('position', row['position'])
+                archived = data.get('archived', bool(row['archived']))
+                if type(position) is not int or not 0 <= position <= 10000 or type(archived) is not bool:
+                    raise ApiError(400, 'Invalid channel order or archive state')
+                if 'kind' in data and data['kind'] != row['kind']:
+                    raise ApiError(400, 'A channel cannot change between text and voice')
+                self.db.execute('UPDATE channels SET name=?,position=?,archived=? WHERE id=?', (name, position, int(archived), channel_id))
+                return {'ok': True}
+            if method == 'POST' and path == '/api/admin/revoke-invite':
+                invite_id = data.get('id')
+                if type(invite_id) is not int:
+                    raise ApiError(400, 'Invalid invitation ID')
+                if self.db.execute('UPDATE invites SET revoked=1 WHERE rowid=?', (invite_id,)).rowcount != 1:
+                    raise ApiError(404, 'Invitation not found')
+                return {'ok': True}
+            if method == 'POST' and path == '/api/admin/invites':
+                expires_at = int(time.time()) + INVITE_LIFETIME
+                for _ in range(10):
+                    invite = '-'.join(secrets.choice(WORDS) for _ in range(4))
+                    inserted = self.db.execute('INSERT OR IGNORE INTO invites(hash,expires_at,created_at) VALUES (?,?,?)', (phrase_digest(invite), expires_at, int(time.time())))
+                    if inserted.rowcount:
+                        return {'invite': invite, 'expires_at': expires_at}
+                raise ApiError(503, 'Could not create invitation; please retry')
+            if method == 'POST' and path == '/api/admin/revoke':
+                member_id = string(data, 'member_id', 128)
+                if member_id == 'parent':
+                    raise ApiError(400, 'Cannot revoke parent; rotate the admin token instead')
+                changed = self.db.execute('UPDATE members SET revoked=1 WHERE id=?', (member_id,))
+                if changed.rowcount != 1:
+                    raise ApiError(404, 'Member not found')
+                return {'ok': True}
+            if method == 'POST' and path == '/api/admin/delete-message':
+                message_id = data.get('message_id')
+                if type(message_id) is not int:
+                    raise ApiError(400, 'message_id must be an integer')
+                self.db.execute("UPDATE messages SET deleted=1,body='' WHERE id=?", (message_id,))
+                return {'ok': True}
+        raise ApiError(404, 'Not found')
+
+
+def b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b'=').decode()
+
+def string(data, key, maximum):
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+        raise ApiError(400, f'{key} must be nonblank text, at most {maximum} characters')
+    return value.strip()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'Walkie'
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, format, *args):
+        pass  # Never log tokens, invitation codes, bodies, or request paths.
+
+    def do_GET(self):
+        assets = {'/admin': ('index.html', 'text/html'), '/admin/': ('index.html', 'text/html'),
+                  '/admin/app.js': ('app.js', 'text/javascript'), '/admin/style.css': ('style.css', 'text/css')}
+        if self.path == '/':
+            self.respond(303, b'', 'text/plain', {'Location': '/admin/'})
+            return
+        if self.path in assets:
+            filename, mime = assets[self.path]
+            self.respond(200, (Path(__file__).parent / 'web' / filename).read_bytes(), mime)
+            return
+        self.handle_api('GET')
+
+    def do_POST(self):
+        self.handle_api('POST')
+
+    def handle_api(self, method):
+        status = 200
+        headers = {}
+        try:
+            data = {}
+            if self.headers.get('Transfer-Encoding'):
+                raise ApiError(400, 'Transfer-Encoding not supported')
+            if method == 'POST':
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                except ValueError:
+                    raise ApiError(400, 'Invalid Content-Length')
+                if not 0 < length <= 16384:
+                    raise ApiError(413, 'JSON body required, maximum 16384 bytes')
+                if self.headers.get_content_type() != 'application/json':
+                    raise ApiError(415, 'Use application/json')
+                try:
+                    data = json.loads(self.rfile.read(length))
+                except (ValueError, UnicodeError):
+                    raise ApiError(400, 'Invalid JSON')
+                if not isinstance(data, dict):
+                    raise ApiError(400, 'JSON object required')
+            authorization = self.headers.get('Authorization', '')
+            token = authorization[7:] if authorization.startswith('Bearer ') else ''
+            if self.path.startswith('/admin/api/'):
+                auth = self.server.web_auth
+                if self.path == '/admin/api/login' and method == 'POST':
+                    cookie, csrf = auth.login(data.get('password'), self.headers.get('Origin'))
+                    headers['Set-Cookie'] = f'{COOKIE}={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={MAX_AGE}'
+                    result = {'csrf': csrf}
+                else:
+                    csrf = auth.session(self.headers.get('Cookie'), self.headers.get('X-CSRF-Token'), self.headers.get('Origin'),
+                                        mutation=method != 'GET', logout=self.path == '/admin/api/logout' and method == 'POST')
+                    if self.path == '/admin/api/session' and method == 'GET':
+                        result = {'csrf': csrf}
+                    elif self.path == '/admin/api/logout' and method == 'POST':
+                        headers['Set-Cookie'] = f'{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0'
+                        result = {'ok': True}
+                    else:
+                        result = self.server.store.dispatch_web(method, self.path.replace('/admin/api/', '/api/admin/', 1), data)
+            else:
+                result = self.server.store.dispatch(method, self.path, token, data)
+        except (ApiError, AuthError) as e:
+            status, result = e.status, {'error': e.message}
+        except (TimeoutError, ConnectionError):
+            return
+        except Exception:
+            status, result = 500, {'error': 'Internal server error'}
+        payload = json.dumps(result, ensure_ascii=False).encode()
+        if status == 429:
+            headers['Retry-After'] = '60'
+        self.respond(status, payload, 'application/json', headers)
+
+    def respond(self, status, payload, mime, headers=None):
+        self.send_response(status)
+        self.send_header('Content-Type', mime + '; charset=utf-8')
+        self.send_header('Content-Length', str(len(payload)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (ConnectionError, TimeoutError):
+            pass
+        self.close_connection = True
+
+
+def make_server(store, host='127.0.0.1', port=8787, web_auth=None):
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.store = store
+    server.web_auth = web_auth or WebAuth()
+    return server
+
+
+def main():
+    path = os.environ.get('WALKIE_DB', 'walkie.sqlite3')
+    key_path = os.environ.get('WALKIE_MOQ_KEY_FILE')
+    moq_key = None
+    if key_path:
+        with open(key_path) as key_file:
+            moq_key = json.load(key_file)
+    store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'), os.environ.get('WALKIE_MOQ_RELAY_URL') or None, moq_key)
+    web_auth = WebAuth(os.environ.get('WALKIE_WEB_PASSWORD_HASH'), os.environ.get('WALKIE_PUBLIC_ORIGIN'))
+    server = make_server(store, os.environ.get('WALKIE_HOST', '127.0.0.1'), int(os.environ.get('WALKIE_PORT', '8787')), web_auth)
+    print('Walkie family API started; credentials and request logging disabled.', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        store.db.close()
+
+
+if __name__ == '__main__':
+    main()

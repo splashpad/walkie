@@ -1,0 +1,129 @@
+# Walkie
+
+**Your people. Your place.** A small, native, invite-only hangout for family and friends.
+
+Walkie for Android includes server-managed text and voice channels, four-word invites, live voice avatars/speaking indicators, and an authenticated parent web dashboard. Self-host the chat server and the MoQ relay. No public signup, discovery feed or stranger DMs.
+
+## Screenshots
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/screenshots/onboarding.png" width="240" alt="Walkie sign-in with server, nickname and invite code"></td>
+    <td align="center"><img src="docs/screenshots/chat.png" width="240" alt="Chat with swipeable channel tabs and no scrollbar"></td>
+    <td align="center"><img src="docs/screenshots/voice.png" width="240" alt="Voice participants with initials avatars and mute state"></td>
+  </tr>
+</table>
+
+Actual Android emulator captures, not mockups, from the latest app with hidden
+channel scrollbars. Chat and voice use an isolated test server and synthetic content.
+The people count is registered members, **not online presence**.
+
+## Native, not a website in a window
+
+Rust + Slint, inspired by [Flectar Mail's client architecture](https://github.com/flectar/mail). Android microphone/speaker access uses the platform APIs; live voice uses [Media over QUIC](https://moq.dev/). Chat history lives in SQLite on your own server, with an app-private local cache on the client.
+
+- [Architecture and current limitations](docs/architecture.md)
+- [Self-hosting](docs/server.md)
+- [Secure parent web dashboard](docs/admin.md)
+- [Voice protocol and relay](docs/voice.md)
+- [Build an Android APK](docs/build.md)
+- [Testing](docs/testing.md) and [release checklist](docs/releasing.md)
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Android[Native Android app]
+        UI[Slint interface] <--> Core[Rust state and API worker]
+        Core <--> Cache[App-private session, history and pending send]
+        Core --> Voice[Rust MoQ client]
+        Audio[Android microphone and speaker] <--> Voice
+    end
+    Core <-->|HTTPS JSON: chat, membership, invites| Caddy[Caddy reverse proxy]
+    Caddy <--> API[Python API]
+    API <--> DB[(SQLite)]
+    API -->|Short-lived room-scoped JWT| Core
+    Voice <-->|QUIC / WebTransport over UDP| Relay[Authenticated MoQ relay]
+    Other[Other approved clients] <--> Relay
+```
+
+| Component | Responsibility |
+| --- | --- |
+| Rust + Slint client | Native UI, background API work, session/cache files and durable retry IDs. No WebView. |
+| Android platform bridge | Microphone permission, capture, speaker playback and audio mixing through JNI. |
+| Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and voice grants. No third-party Python dependencies. |
+| MoQ relay | Authenticated live voice forwarding, separate from chat storage. Uses a shared signing key with the API. |
+| Caddy | Trusted HTTPS for the API. Voice uses a separate UDP endpoint, not the HTTP reverse-proxy route. |
+
+**Text flow:** the app posts messages over HTTPS and polls state approximately every
+two seconds. The server returns the latest 100 messages; the app caches them locally.
+Pending sends keep their idempotency key across retries/restarts to avoid duplicate messages.
+
+**Voice flow:** the app requests a five-minute, room-scoped JWT from the API, then
+connects directly to the private MoQ relay. Audio is currently 16 kHz mono PCM in
+20 ms frames, not Opus. Microphones start muted; leaving or backgrounding ends voice.
+Grant refresh reconnects and remutes at roughly four minutes.
+
+### Who controls channels?
+
+The **server is authoritative**. Channels are persisted in SQLite and returned by
+`/api/state`; the app renders that list in a horizontally scrollable channel bar.
+
+- Parents create text or voice channels, rename them, set display order, and archive or
+  restore them at **`/admin/`**. Names can change without changing IDs or losing history.
+- Connected apps pick up changes on their next state refresh. If the selected room is
+  archived, the app switches to an available channel; an empty server shows a waiting screen.
+- Switching channels stops any active voice capture. Each voice channel gets its own
+  scoped MoQ namespace. Archived channels cannot accept new messages or voice grants.
+- All approved members currently share all active channels. Per-channel permissions are
+  not implemented.
+
+### Parent web dashboard
+
+Open `/admin/` on your server. Manage channels, member access, invitations, and recent
+messages from a responsive browser UI. It uses a **separate parent password**, salted
+scrypt hashing, Secure/HttpOnly/SameSite cookies, expiring sessions, CSRF protection,
+exact-origin checks and login throttling. No admin credential is bundled in the app or
+stored in browser localStorage. Configure the password and HTTPS origin using the
+[parent administration guide](docs/admin.md); login fails closed if unconfigured.
+
+<details>
+<summary>See the web dashboard (isolated test data)</summary>
+
+![Walkie parent dashboard with editable channels](docs/screenshots/admin.png)
+
+</details>
+
+## Quick server start
+
+Generate independent random secrets and keep them outside git:
+
+```sh
+export WALKIE_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export WALKIE_INVITE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+docker compose up -d --build
+```
+
+The base Compose binds chat to loopback only. Add a trusted HTTPS reverse proxy and a private authenticated MoQ relay as documented before connecting phones. The native client intentionally rejects plain HTTP. Text can run without a relay; voice reports that it is unavailable rather than simulating a call. The optional `compose.voice.yaml` overlay builds the pinned relay and wires both services to your signing key; see the voice guide for TLS, interface binding and file permissions.
+
+## First login
+
+Enter your HTTPS server, a nickname, and a single-use invite. The server owner can instead paste their admin token in the invite field to open the parent account. Parent controls live under the top-right menu. Never share the admin token with a child.
+
+New parent-generated invitations use four familiar words. Spaces, hyphens and
+capitalization are interchangeable; phrases are single-use and expire after 48 hours.
+Existing random codes remain valid under their original rules. Enrollment is rate-limited.
+The random `WALKIE_INVITE` above is the legacy bootstrap invite; parent-generated codes
+use the phrase format automatically, without requiring an APK update.
+
+Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against your server/relay.
+
+## Development
+
+```sh
+python3 -m unittest discover -s server -v
+cargo test -p walkie-voice
+cargo test -p walkie-client
+```
+
+GPL-3.0-only. Third-party dependencies retain their own licenses. Android SDK/NDK are build prerequisites, not bundled source.
