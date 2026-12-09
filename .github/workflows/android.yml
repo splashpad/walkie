@@ -32,6 +32,8 @@ jobs:
       - name: Test server and Rust, then build APK
         run: |
           df -h /
+          # Keep the output directory runner-owned for the checksum step.
+          mkdir -p artifacts
           docker run --rm \
             -e WALKIE_VOICE_TRANSPORT=${{ matrix.transport }} \
             -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
