@@ -674,14 +674,14 @@ fn worker(
                     continue;
                 }
                 {
-                    #[cfg(not(feature = "p2p-poc"))]
+                    #[cfg(not(feature = "p2p"))]
                     let result = api(
                         &client,
                         &session,
                         "/api/voice/join",
                         Some(json!({"channel_id":channel})),
                     );
-                    #[cfg(feature = "p2p-poc")]
+                    #[cfg(feature = "p2p")]
                     let result: Result<serde_json::Value, String> = Ok(json!({}));
                     match result {
                         Ok(_grant) => {
@@ -695,21 +695,21 @@ fn worker(
                                 continue;
                             }
                             mic.store(false, Ordering::Relaxed);
-                            #[cfg(not(feature = "p2p-poc"))]
+                            #[cfg(not(feature = "p2p"))]
                             let config = walkie_voice::VoiceConfig {
                                 relay_url: _grant["relay_url"].as_str().unwrap_or_default().into(),
                                 token: _grant["token"].as_str().unwrap_or_default().into(),
                                 identity: _grant["identity"].as_str().unwrap_or_default().into(),
                             };
-                            #[cfg(feature = "p2p-poc")]
+                            #[cfg(feature = "p2p")]
                             let config = walkie_voice::p2p_room::RoomConfig {
                                 server: session.server.clone(),
                                 token: session.token.clone(),
                                 channel_id: channel.clone(),
                             };
-                            #[cfg(feature = "p2p-poc")]
+                            #[cfg(feature = "p2p")]
                             use walkie_voice::p2p_room::spawn as spawn_voice;
-                            #[cfg(not(feature = "p2p-poc"))]
+                            #[cfg(not(feature = "p2p"))]
                             use walkie_voice::spawn as spawn_voice;
                             let sender = tx.clone();
                             let current = generation;
@@ -760,14 +760,14 @@ fn worker(
                 let msg = match event {
                     Connecting => "Connecting…".into(),
                     Connected => {
-                        if cfg!(feature = "p2p-poc") {
+                        if cfg!(feature = "p2p") {
                             "P2P room joined — waiting for direct peers".into()
                         } else {
                             "Connected".into()
                         }
                     }
                     PeerJoined(_) => {
-                        if cfg!(feature = "p2p-poc") {
+                        if cfg!(feature = "p2p") {
                             "Direct peer connected".into()
                         } else {
                             "Someone joined.".into()
