@@ -20,6 +20,9 @@ def main():
     probe = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ.get('CARGO_TARGET_DIR', str(ROOT / 'target'))) / 'debug/examples/p2p_room_probe'
     if not probe.is_file():
         raise RuntimeError('Build p2p_room_probe before running this script')
+    sustain = int(os.environ.get('WALKIE_PROBE_SECONDS', '15'))
+    if not 15 <= sustain <= 600:
+        raise ValueError('WALKIE_PROBE_SECONDS must be 15..600')
     with tempfile.TemporaryDirectory(prefix='walkie-p2p-room-') as temporary:
         directory = Path(temporary)
         admin = secrets.token_urlsafe(48)
@@ -58,7 +61,7 @@ def main():
             descriptor = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w') as stream:
                 json.dump({'server': origin, 'channel_id': 'voice', 'tokens': tokens}, stream)
-            subprocess.run([str(probe), str(config)], cwd=ROOT, timeout=90, check=True)
+            subprocess.run([str(probe), str(config)], cwd=ROOT, timeout=sustain + 75, check=True)
             print('Isolated three-client P2P probe passed; media-relay endpoint absent (404).')
         finally:
             server.shutdown()

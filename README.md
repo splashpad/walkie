@@ -61,7 +61,7 @@ Pending sends keep their idempotency key across retries/restarts to avoid duplic
 **Voice flow:** authenticated HTTPS discovery provides short-lived peer membership.
 Each pair exchanges MoQ audio directly over QUIC. Microphones start muted;
 leaving or backgrounding ends voice. Audio is currently 16 kHz mono PCM in 20 ms
-frames, not Opus. Endpoint refresh reconnects and remutes at roughly four minutes.
+frames, not Opus. Membership renews without reconnecting or changing the microphone state.
 Cloudflare Tunnel can carry signaling, but does not supply peer NAT traversal.
 Cross-network phone acceptance remains pending; see [P2P status](docs/voice.md).
 

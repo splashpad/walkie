@@ -1,7 +1,7 @@
-//! Experimental server-signaled direct mesh. HTTPS carries membership only;
+//! Server-signaled direct mesh. HTTPS carries membership only;
 //! audio uses authenticated peer QUIC, with no media relay or fallback.
 use super::*;
-use crate::p2p::{Call, NetworkMode, Offer, Peer, Route};
+use crate::p2p::{Call, Offer, Peer, Route};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::SocketAddr};
 use tokio::{
@@ -9,7 +9,12 @@ use tokio::{
     time::Instant,
 };
 
+/// Reuse across joins from one app instance; independent clients use separate gates.
+#[derive(Clone, Default)]
+pub struct RoomLifecycle(Arc<tokio::sync::Mutex<()>>);
+
 pub struct RoomConfig {
+    pub lifecycle: RoomLifecycle,
     pub server: String,
     pub token: String,
     pub channel_id: String,
@@ -62,6 +67,13 @@ struct Slot {
     pending: Option<AbortHandle>,
     attempts: u8,
     retry_at: Instant,
+}
+impl Slot {
+    fn connected(&mut self, call: Call, muted: bool) {
+        self.attempts = 0; // Consecutive failures, not lifetime connections.
+        call.handle.set_muted(muted);
+        self.call = Some(call);
+    }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -390,20 +402,31 @@ async fn run(
     callback: PcmCallback,
     status: StatusCallback,
 ) -> Result<()> {
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let lifecycle = config.lifecycle.clone();
+    let _handoff = tokio::select! {
+        _ = stop.changed() => return Ok(()),
+        guard = lifecycle.0.lock() => guard,
+    };
+    if *stop.borrow() {
+        return Ok(());
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let peer = tokio::select! {
         _ = stop.changed() => return Ok(()),
-        result = Peer::bind("0.0.0.0:0".parse()?, &config.channel_id, NetworkMode::DirectOnly, Duration::from_secs(300)) => Arc::new(result?),
+        result = Peer::bind_room("0.0.0.0:0".parse()?, &config.channel_id) => Arc::new(result?),
     };
-    let lifetime = Instant::now() + Duration::from_secs(295);
     let roster = Roster::default();
     let mut slots = HashMap::<String, Slot>::new();
     let mut pairs = JoinSet::new();
     let mut polls = JoinSet::new();
     let mut session = String::new();
+    let mut release_after = Instant::now();
     let result: Result<()> = async {
         // Interface discovery is asynchronous; do not register an empty offer.
         let discovery = Instant::now() + Duration::from_secs(4);
@@ -413,6 +436,7 @@ async fn run(
         }
         let started = Instant::now();
         let join_body = Join { channel_id: &config.channel_id, endpoint_id: peer.offer().id.to_string(), addresses: addresses(&peer) };
+        release_after = started + Duration::from_secs(34);
         let joined = tokio::select! {
             _ = stop.changed() => return Ok(()),
             result = request(&client, &base, &config.token, "api/voice/p2p/join", &join_body) => result?,
@@ -428,7 +452,6 @@ async fn run(
             let next_expiry = roster.lock().unwrap().values().map(|auth| auth.until).min().unwrap_or(lease).min(lease);
             tokio::select! {
                 _ = stop.changed() => break,
-                _ = tokio::time::sleep_until(lifetime) => { status(VoiceStatus::Error("Direct voice proof-of-concept expires after five minutes; rejoin to continue".into())); break; },
                 _ = tokio::time::sleep_until(next_expiry) => {
                     ensure!(Instant::now() < lease, "signaling lease expired");
                     roster.lock().unwrap().retain(|_, auth| auth.until > Instant::now());
@@ -440,6 +463,7 @@ async fn run(
                 },
                 _ = tick.tick(), if polls.is_empty() => {
                     let (client, base, token, id, advertised) = (client.clone(), base.clone(), config.token.clone(), session.clone(), addresses(&peer));
+                    release_after = Instant::now() + Duration::from_secs(34);
                     polls.spawn(async move {
                         let started = Instant::now();
                         (started, request(&client, &base, &token, "api/voice/p2p/poll", &Poll { session_id: &id, addresses: advertised }).await)
@@ -456,10 +480,10 @@ async fn run(
                         && let Some(slot) = slots.get_mut(&id).filter(|slot| slot.generation == expected) {
                             slot.pending = None;
                             match result {
-                                Ok(call) => { call.handle.set_muted(*muted.borrow()); slot.call = Some(call); },
+                                Ok(call) => { slot.connected(call, *muted.borrow()); },
                                 Err(_) => {
                                     slot.retry_at = Instant::now() + Duration::from_secs(2);
-                                    if slot.attempts >= 3 { status(VoiceStatus::Error("Direct peer unreachable after three attempts; check Tailscale and rejoin".into())); }
+                                    if slot.attempts >= 3 { status(VoiceStatus::Error("Direct peer unreachable after three attempts; check network reachability and rejoin".into())); }
                                 }
                             }
                     }
@@ -493,15 +517,22 @@ async fn run(
     while pairs.join_next().await.is_some() {}
     while polls.join_next().await.is_some() {}
     peer.close().await;
+    let mut released = false;
     if !session.is_empty() {
-        let _ = client
+        released = client
             .post(base.join("api/voice/p2p/leave")?)
             .bearer_auth(&config.token)
             .json(&Leave {
                 session_id: &session,
             })
             .send()
-            .await;
+            .await
+            .is_ok_and(|response| response.status().is_success());
+    }
+    if !released {
+        // A lost join/leave response can leave a server slot alive. Keep the
+        // per-app handoff gate until its last possible lease has expired.
+        tokio::time::sleep_until(release_after).await;
     }
     result
 }
@@ -509,6 +540,80 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_queued_rejoin_never_starts_network_work() {
+        let lifecycle = RoomLifecycle::default();
+        let previous_cleanup = lifecycle.0.lock().await;
+        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn(
+            RoomConfig {
+                lifecycle: lifecycle.clone(),
+                server: "http://127.0.0.1:9".into(),
+                token: "test-token".into(),
+                channel_id: "voice".into(),
+            },
+            |_, _| {},
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+        .unwrap();
+        assert_eq!(receiver.recv().await.unwrap(), VoiceStatus::Connecting);
+        handle.shutdown();
+        let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, VoiceStatus::Disconnected); // No failed HTTP attempt.
+        drop(previous_cleanup);
+    }
+
+    #[tokio::test]
+    async fn successful_reconnections_do_not_exhaust_retry_budget() {
+        let a = Arc::new(
+            Peer::bind_room("127.0.0.1:0".parse().unwrap(), "voice")
+                .await
+                .unwrap(),
+        );
+        let b = Peer::bind_room("127.0.0.1:0".parse().unwrap(), "voice")
+            .await
+            .unwrap();
+        let roster = Roster::default();
+        let mut slots = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let callback: PcmCallback = Arc::new(|_, _| {});
+        let status: StatusCallback = Arc::new(|_| {});
+        let mut state = snapshot();
+        state.peers[0].endpoint_id = b.offer().id.to_string();
+        state.peers[0].addresses = addresses(&b);
+        let own = state.session_id.clone();
+        apply_snapshot(
+            state,
+            &own,
+            "voice",
+            Instant::now(),
+            &roster,
+            &mut slots,
+            &status,
+        )
+        .unwrap();
+        for _ in 0..5 {
+            schedule(&a, &roster, &mut slots, &mut tasks, &callback, &status).unwrap();
+            assert!(!tasks.is_empty(), "healthy reconnect exhausted attempts");
+            let (outcome, incoming) =
+                tokio::join!(tasks.join_next(), b.pair(a.offer(), |_, _| {}, |_| {}));
+            let (id, _, call) = outcome.unwrap().unwrap();
+            let slot = slots.get_mut(&id).unwrap();
+            slot.pending = None;
+            slot.connected(call.unwrap(), false);
+            assert!(!slot.call.as_ref().unwrap().handle.muted.borrow().clone());
+            drop(incoming.unwrap());
+            slot.call = None;
+        }
+        a.close().await;
+        b.close().await;
+    }
 
     fn snapshot() -> Snapshot {
         Snapshot {
@@ -532,6 +637,7 @@ mod tests {
     #[test]
     fn signaling_url_requires_tls_except_numeric_loopback() {
         let mut config = RoomConfig {
+            lifecycle: RoomLifecycle::default(),
             server: String::new(),
             token: "private".into(),
             channel_id: "voice".into(),

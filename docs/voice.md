@@ -44,8 +44,10 @@ may not permit direct connectivity at all.
   rosters are generation identifiers, not credentials; ownership uses member auth.
 - HTTP registration binds a claimed key to the authenticated member; possession
   is subsequently verified by QUIC peers, not proven by the HTTP request itself.
-- Five-minute endpoint lifetime; the app refreshes every four minutes and returns
-  to muted. Roster removals terminate connections.
+- Room sessions last while renewable membership is valid; no periodic reconnect
+  or forced remute. Raw standalone probes retain a five-minute maximum lifetime.
+  Roster removals terminate connections. Same-app joins wait for prior cleanup;
+  an uncertain join/leave waits out the last possible lease to avoid capacity races.
 
 PCM costs approximately 256 kbit/s per recipient per speaker before overhead;
 mesh fan-out increases upload and battery costs. Opus is separate follow-up work.
@@ -60,6 +62,8 @@ cargo test --locked -p walkie-voice --lib
 cargo build --locked -p walkie-voice --examples
 python3 scripts/test-p2p-probe.py target/debug/examples/p2p_probe
 python3 scripts/test-p2p-room.py
+# Regression across the previous four/five-minute forced teardown boundaries:
+WALKIE_PROBE_SECONDS=310 python3 scripts/test-p2p-room.py
 bash scripts/build-android.sh
 ```
 
@@ -82,7 +86,7 @@ approximately ten seconds and reports the actual selected connection route.
 
 ## Evidence and promotion gates
 
-On Omarchy, the direct transport suite passes 13 tests, including concurrent
+On Omarchy, the direct transport suite passes 16 tests, including concurrent
 three-peer mesh, independent departure, cancelled pairing/retry, unknown-key and
 wrong-room rejection, mute, expiry and teardown. The server suite passes 25 tests,
 including peer authorization/lease/capacity cases. Initial two-process probes
@@ -101,7 +105,7 @@ Before declaring production acceptance:
 
 1. **Passed:** authenticated discovery/media with three synthetic peers.
 2. Build/install the APK; test joining, microphone permission, mute,
-   background/lock teardown and four-minute refresh on real phones.
+   background/lock teardown and sustained microphone state on real phones.
 3. Two phones: same Wi-Fi, different Wi-Fi, cellular/Wi-Fi, then a blocked direct
    path. The last case must fail clearly, not silently route media via the server.
 4. Three physical phones and a sustained 30-minute call: every pair connected,

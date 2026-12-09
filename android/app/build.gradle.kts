@@ -6,7 +6,7 @@ android {
         applicationId = "io.splashpad.walkie"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
+        versionCode = 9
         versionName = "1.1.0"
         resValue("string", "app_name", "Walkie")
         ndk { abiFilters += providers.environmentVariable("WALKIE_ANDROID_ABI").orElse("arm64-v8a").get() }

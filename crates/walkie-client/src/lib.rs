@@ -71,7 +71,6 @@ enum Command {
     Invite,
     Revoke(String),
     Voice(bool),
-    RefreshVoice,
     RestorePending,
     DiscardPending,
     VoiceEvent(u64, walkie_voice::VoiceStatus),
@@ -386,7 +385,7 @@ fn worker(
     let mut last_poll = Instant::now() - Duration::from_secs(10);
     let mut voice: Option<walkie_voice::VoiceHandle> = None;
     let mut generation = 0u64;
-    let mut voice_started = Instant::now();
+    let voice_lifecycle = walkie_voice::p2p_room::RoomLifecycle::default();
     if !session.token.is_empty() {
         let server = session.server.clone();
         update(&ui, move |w| {
@@ -619,20 +618,15 @@ fn worker(
                     Ok(_) => {
                         status(
                             &ui,
-                            "Member removed. Existing voice access expires within 5 minutes.",
+                            "Member removed. Voice access ends on the next membership update.",
                         );
                         last_poll = Instant::now() - Duration::from_secs(10);
                     }
                     Err(e) => status(&ui, e),
                 }
             }
-            Ok(command @ (Command::Voice(_) | Command::RefreshVoice)) => {
-                let refresh = matches!(command, Command::RefreshVoice);
-                let join = !matches!(command, Command::Voice(false));
-                if join && !refresh && voice.is_some() {
-                    continue;
-                }
-                if refresh && voice.is_none() {
+            Ok(Command::Voice(join)) => {
+                if join && voice.is_some() {
                     continue;
                 }
                 generation += 1;
@@ -670,6 +664,7 @@ fn worker(
                     }
                     mic.store(false, Ordering::Relaxed);
                     let config = walkie_voice::p2p_room::RoomConfig {
+                        lifecycle: voice_lifecycle.clone(),
                         server: session.server.clone(),
                         token: session.token.clone(),
                         channel_id: channel.clone(),
@@ -696,7 +691,6 @@ fn worker(
                             room.lock().unwrap().handle = Some(handle.clone());
                             install_voice(Some(handle.clone()), mic.clone());
                             voice = Some(handle);
-                            voice_started = Instant::now();
                             update(&ui, |w| {
                                 w.set_in_voice(true);
                                 w.set_mic_on(false);
@@ -750,11 +744,6 @@ fn worker(
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if voice.is_some() && voice_started.elapsed() > Duration::from_secs(240) {
-            // Rotate the room grant before expiry; never retain revoked access forever.
-            let _ = tx.send(Command::RefreshVoice);
-            voice_started = Instant::now();
         }
         if !session.token.is_empty() && last_poll.elapsed() >= Duration::from_secs(2) {
             last_poll = Instant::now();

@@ -120,6 +120,7 @@ fn run() -> Result<()> {
         let own_sample = ((index + 1) * 1000) as i16;
         let handle = p2p_room::spawn(
             RoomConfig {
+                lifecycle: Default::default(),
                 server: config.server.clone(),
                 token: config.tokens[index].clone(),
                 channel_id: config.channel_id.clone(),
@@ -203,10 +204,31 @@ fn run() -> Result<()> {
         .iter()
         .map(|state| state.lock().unwrap().total())
         .collect();
-    let sustain_until = Instant::now() + Duration::from_secs(15);
+    let sustain: u64 = std::env::var("WALKIE_PROBE_SECONDS")
+        .unwrap_or_else(|_| "15".into())
+        .parse()?;
+    ensure!(
+        (15..=600).contains(&sustain),
+        "sustain must be 15..600 seconds"
+    );
+    let sustain_until = Instant::now() + Duration::from_secs(sustain);
+    let mut checkpoint = Instant::now();
+    let mut previous = baseline.clone();
     while Instant::now() < sustain_until {
         tick(&clients, 3)?;
         healthy(&states, 3)?;
+        if checkpoint.elapsed() >= Duration::from_secs(5) {
+            for (index, state) in states.iter().enumerate() {
+                let total = state.lock().unwrap().total();
+                ensure!(
+                    total >= previous[index] + 100,
+                    "client {} stalled or remuted",
+                    index + 1
+                );
+                previous[index] = total;
+            }
+            checkpoint = Instant::now();
+        }
     }
     for (index, state) in states.iter().enumerate() {
         let state = state.lock().unwrap();
@@ -217,9 +239,10 @@ fn run() -> Result<()> {
             index + 1
         );
         println!(
-            "Client {}: {} matching frames in 15 seconds from two distinct peers.",
+            "Client {}: {} matching frames in {} seconds from two distinct peers.",
             index + 1,
-            received
+            received,
+            sustain
         );
     }
     clients.0[2].shutdown();

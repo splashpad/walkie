@@ -36,7 +36,7 @@ Use a private network / VPN and a self-hosted server with trusted HTTPS. Run tes
 - Native PCM voice uses more bandwidth than Opus (about256kbps per active speaker
   before overhead). Device acoustic echo cancellation is attempted when available;
   headphones are preferred until real-device audio is validated.
-- Room authorization refresh currently reconnects/remutes after about4 minutes.
+- Membership refresh preserves the connection and microphone state.
 - Text and media are transport encrypted, not end-to-end encrypted against the
   server operator. These checks are not a security certification.
 
