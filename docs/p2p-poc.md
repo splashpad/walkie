@@ -73,7 +73,8 @@ loopback and exchange the generated public offer files through a **trusted**
 channel. The process waits up to 120 seconds for its peer file. Transfer to a
 temporary name then rename into place so the reader cannot see partial JSON.
 Each process sends ten seconds of synthetic PCM and exits nonzero unless at least
-100 matching frames return. It never captures a microphone or plays a speaker.
+450 matching frames return. A peer finishing slightly earlier is accepted only
+after at least nine seconds and 450 received frames; early disconnects fail. It never captures a microphone or plays a speaker.
 
 For a NAT experiment **without Tailscale**, use `internet 0.0.0.0:0`, exchange
 fresh offers and read the path changes printed by the probe. Do not upload offers
@@ -126,3 +127,40 @@ live-relay tests remained explicitly skipped (no production credentials used).
 Two independent probe processes each received **490 matching PCM frames** over
 10 seconds and reported **Direct**, with iroh relay support disabled. This is
 loopback proof only; internet/NAT and physical-phone tests are still pending.
+
+## Gates before making this the default architecture
+
+Omarchy can run transport tests, emulators and builds. Two processes on Omarchy
+share a network and cannot establish cross-household reliability. Keep the
+released Tailscale/relay path while progressing through these gates:
+
+1. **Transport baseline:** green native CI, explicit direct/relayed metrics,
+   repeatable connect/disconnect, and failure when media stops early. Inject loss,
+   delay and reconnects in a development-only network namespace; do not change the
+   development host's global networking or production networking.
+2. **Usable experimental APK:** authenticated server rendezvous binds the invited
+   member and voice room to an ephemeral endpoint key. Provide an explicit P2P
+   mode and route diagnostics; retain the working relay mode. Use a separate test
+   install/data directory and test server so the stable family app is untouched.
+   Build/sign on the development host. No migration or deployment is implied by
+   this checklist.
+3. **Physical two-phone matrix:** same Wi-Fi, different Wi-Fi networks, Wi-Fi vs
+   cellular, then restrictive UDP requiring fallback. Record selected media path,
+   join time, received frame rate, loss/jitter, perceived delay and reconnect time.
+   A tailnet run proves reachability, not internet NAT traversal: separately test
+   without tailnet media candidates before claiming independence from Tailscale.
+4. **Lifecycle and security:** mute/unmute, leave/rejoin, screen lock/background,
+   Wi-Fi/cellular handoff, expiry/renewal, revocation and archived rooms. Verify
+   capture actually stops when required and neither revoked nor cross-room peers
+   can obtain fresh grants or retain access beyond the documented revocation bound.
+5. **Real family-size calls:** at least three phones, simultaneous speakers and a
+   sustained 30-minute session. Measure CPU/battery, upload fan-out and audio gaps;
+   confirm every peer pair's route. Two-peer success alone does not validate mesh.
+6. **Promotion:** review the recorded results and remaining limits with the owner,
+   then opt in a small group with a rollback switch. Make P2P the default only
+   after the phone and network gates pass; retain authenticated fallback for
+   networks that cannot sustain a direct connection.
+
+The API remains the control plane for invites, membership, rooms and peer
+coordination. Media becomes direct-first with encrypted fallback where necessary;
+"P2P" is not a promise that no relay service will ever be needed.

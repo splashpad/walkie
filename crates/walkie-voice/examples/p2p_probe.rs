@@ -77,20 +77,35 @@ async fn main() -> Result<()> {
     let mut ticks = tokio::time::interval(Duration::from_millis(20));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut route = Route::Unknown;
+    let started = std::time::Instant::now();
     for _ in 0..500 {
         ticks.tick().await;
         let current = call.route();
+        if current == Route::Closed {
+            // The other process may finish its window a few ticks before us.
+            // Only accept departure after a sustained, near-complete exchange.
+            ensure!(
+                started.elapsed() >= Duration::from_secs(9) && count.load(Ordering::Relaxed) >= 450,
+                "peer departed too early"
+            );
+            break;
+        }
         if current != route {
             println!("Selected transport path: {current:?}");
             route = current;
         }
-        call.handle.send_pcm(vec![1000; FRAME_SAMPLES])?;
+        if let Err(error) = call.handle.send_pcm(vec![1000; FRAME_SAMPLES]) {
+            if started.elapsed() >= Duration::from_secs(9) && count.load(Ordering::Relaxed) >= 450 {
+                break;
+            }
+            return Err(error);
+        }
     }
     let total = count.load(Ordering::Relaxed);
     println!("Received {total} matching synthetic PCM frames; last path: {route:?}");
     drop(call);
     peer.close().await;
-    ensure!(total >= 100, "insufficient bidirectional media received");
+    ensure!(total >= 450, "insufficient bidirectional media received");
     // A relayed result is valid connectivity evidence, never direct-path proof.
     Ok(())
 }
