@@ -127,3 +127,9 @@ the ring. Participant state is in-memory only and cleared on departure, disconne
 room change, sign-out, and grant rotation; generation checks reject stale callbacks.
 Only people connected to the current room are shown, after joining it. Custom
 photo uploads and a room preview before joining are not implemented.
+
+## Experimental peer-to-peer transport
+
+The opt-in [`p2p-poc` experiment](p2p-poc.md) exchanges the same audio/presence
+tracks between two key-authenticated peers using iroh. It is a library/probe PoC,
+not an Android option; the released app and default relay transport are unchanged.

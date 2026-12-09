@@ -9,6 +9,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Experimental, manually paired peer transport; never selected by the app.
+#[cfg(feature = "p2p-poc")]
+pub mod p2p;
+
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320;
 const TRACK: &str = "walkie.pcm-s16le.16000.mono.v1";
