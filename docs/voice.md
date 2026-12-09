@@ -1,5 +1,10 @@
 # Walkie voice transport
 
+> **P2P default:** normal client/APK builds now use direct peer voice; see
+> [P2P architecture and acceptance](p2p-poc.md). Relay grants, relay-specific
+> audience limits and five-minute relay revocation windows below apply only to
+> explicitly selected legacy builds. Phone and cross-network acceptance is pending.
+
 Walkie uses the actual [MoQ](https://moq.dev/) protocol over verified-TLS
 WebTransport/QUIC, not a WebRTC substitute or a simulated call. The native
 transport crate is separate from Slint and Android audio device code.

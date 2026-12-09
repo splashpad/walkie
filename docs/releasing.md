@@ -1,5 +1,10 @@
 # Release checklist
 
+> **P2P default:** normal client/APK builds now use direct peer voice; see
+> [P2P architecture and acceptance](p2p-poc.md). Relay grants, relay-specific
+> audience limits and five-minute relay revocation windows below apply only to
+> explicitly selected legacy builds. Phone and cross-network acceptance is pending.
+
 Version metadata is preparation, not a published release. Tag and publish only
 after verifying the exact distributable and its upgrade path.
 

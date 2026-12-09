@@ -25,10 +25,20 @@ export ANDROID_NDK_HOME
 
 # A persistent /root/.android Docker volume keeps debug updates installable
 # without uninstalling the previous build (and losing its session).
+# Transport selection and package identity are independent. The old POC flag
+# retains the side-by-side test package; ordinary builds now use direct P2P.
+export WALKIE_VOICE_TRANSPORT="${WALKIE_VOICE_TRANSPORT:-p2p}"
 features=()
 artifact_suffix=""
+case "$WALKIE_VOICE_TRANSPORT" in
+  p2p) ;;
+  relay) features=(--no-default-features); artifact_suffix="-legacy" ;;
+  *) echo "WALKIE_VOICE_TRANSPORT must be p2p or relay" >&2; exit 1 ;;
+esac
 if [[ "${WALKIE_P2P_POC:-0}" == "1" ]]; then
-    features=(--features p2p-poc)
+    if [[ "$WALKIE_VOICE_TRANSPORT" != p2p ]]; then
+        echo "WALKIE_P2P_POC requires the p2p transport" >&2; exit 1
+    fi
     artifact_suffix="-p2p"
 fi
 cargo build --locked --release --lib -p walkie-client --target "$rust_target" "${features[@]}"

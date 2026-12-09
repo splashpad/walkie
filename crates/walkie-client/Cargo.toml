@@ -6,8 +6,9 @@ license = "GPL-3.0-only"
 build = "build.rs"
 
 [features]
-default = []
-p2p-poc = ["walkie-voice/p2p-poc"]
+default = ["p2p"]
+p2p = ["walkie-voice/p2p-poc"]
+p2p-poc = ["p2p"] # compatibility for existing test builds
 
 [lib]
 name = "walkie"

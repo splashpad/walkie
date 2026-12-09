@@ -15,6 +15,10 @@ docker run --rm \
   walkie-android
 ```
 
+The default build uses direct P2P voice in the normal `io.splashpad.walkie` package.
+The server must enable `WALKIE_P2P_ENABLED=1` (the base Compose now does this).
+There is no automatic relay fallback.
+
 Output: `artifacts/walkie-arm64-debug.apk`. Preserve the `walkie-debug-signing`
 volume so test updates retain the same signature. The keystore is never committed.
 CI provides downloadable APK artifacts, not production-signed releases; ephemeral
@@ -48,3 +52,16 @@ Run builds, tests and emulators on a development machine. Deploy built images to
 your runtime host; keep SDKs, test fixtures and signing credentials out of the
 production service. The commands above produce debug APKs for development, not
 a signed store release. See the [release checklist](releasing.md).
+
+## Explicit alternate builds
+
+- `WALKIE_VOICE_TRANSPORT=relay bash scripts/build-android.sh`: legacy relay,
+  `io.splashpad.walkie.legacy`, artifact `walkie-arm64-legacy-debug.apk`.
+- `WALKIE_P2P_POC=1 bash scripts/build-android.sh`: same P2P transport in the
+  existing side-by-side `io.splashpad.walkie.p2p` test package.
+- Native legacy client: `cargo build -p walkie-client --no-default-features`.
+
+CI builds the normal P2P APK and the explicit legacy APK on every PR. Download
+artifacts from the **Android APK** workflow on the PR's exact commit. APKs remain
+**debug-signed**, not store releases. Production release signing and physical-phone
+acceptance remain separate gates; see [P2P acceptance](p2p-poc.md).

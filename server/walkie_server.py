@@ -145,7 +145,7 @@ class Store:
         # Called only under Store.lock, after normal bearer authentication. Registering an
         # endpoint key here is not proof of possession; peers must verify it in QUIC.
         if not self.p2p_enabled:
-            raise ApiError(503, 'Experimental P2P voice is disabled')
+            raise ApiError(503, 'P2P voice is disabled')
         if not isinstance(data, dict):
             raise ApiError(400, 'JSON object required')
         now = int(time.time())

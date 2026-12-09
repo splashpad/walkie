@@ -14,10 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - p2p: '0'
+          - transport: p2p
             artifact: walkie-arm64-debug
-          - p2p: '1'
-            artifact: walkie-arm64-p2p-debug
+          - transport: relay
+            artifact: walkie-arm64-legacy-debug
     steps:
       - uses: actions/checkout@v4
       - name: Free unused hosted-runner toolchains
@@ -33,13 +33,13 @@ jobs:
         run: |
           df -h /
           docker run --rm \
-            -e WALKIE_P2P_POC=${{ matrix.p2p }} \
+            -e WALKIE_VOICE_TRANSPORT=${{ matrix.transport }} \
             -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
             -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
             -v "$PWD:/workspace" walkie-android bash -euc '
               python3 -m unittest discover -s server -p "test_*.py"
               features=()
-              if [ "$WALKIE_P2P_POC" = 1 ]; then features=(--features p2p-poc); fi
+              if [ "$WALKIE_VOICE_TRANSPORT" = relay ]; then features=(--no-default-features); fi
               cargo test --locked --workspace "${features[@]}"
               # Native tests are complete; Android uses the separate release profile.
               cargo clean --profile dev
@@ -47,11 +47,15 @@ jobs:
               bash scripts/build-android.sh
               df -h /workspace
             '
+      - name: Record APK checksum
+        run: sha256sum artifacts/${{ matrix.artifact }}.apk > artifacts/${{ matrix.artifact }}.apk.sha256
       - name: Report remaining disk space
         if: always()
         run: df -h /
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: artifacts/${{ matrix.artifact }}.apk
+          path: |
+            artifacts/${{ matrix.artifact }}.apk
+            artifacts/${{ matrix.artifact }}.apk.sha256
           if-no-files-found: error

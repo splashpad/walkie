@@ -1,5 +1,10 @@
 # Walkie architecture
 
+> **P2P default:** normal client/APK builds now use direct peer voice; see
+> [P2P architecture and acceptance](p2p-poc.md). Relay grants, relay-specific
+> audience limits and five-minute relay revocation windows below apply only to
+> explicitly selected legacy builds. Phone and cross-network acceptance is pending.
+
 Walkie is an independent implementation inspired by [Flectar Mail](https://github.com/flectar/mail)'s native architecture: a Rust application core, declarative Slint presentation, explicit Android platform integration, and local data available before a network refresh. No Flectar application source, UI, branding, patched dependencies, or email renderer is copied. Gradle's standard wrapper is included for reproducible packaging.
 
 ## Layers
