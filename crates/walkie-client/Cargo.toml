@@ -5,6 +5,10 @@ edition = "2021"
 license = "GPL-3.0-only"
 build = "build.rs"
 
+[features]
+default = []
+p2p-poc = ["walkie-voice/p2p-poc"]
+
 [lib]
 name = "walkie"
 crate-type = ["cdylib", "rlib"]

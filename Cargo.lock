@@ -7339,6 +7339,8 @@ dependencies = [
  "bytes",
  "moq-native",
  "moq-net",
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tokio",
  "url",

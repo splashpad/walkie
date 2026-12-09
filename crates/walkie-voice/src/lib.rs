@@ -9,9 +9,11 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// Experimental, manually paired peer transport; never selected by the app.
+/// Experimental direct peer transport, enabled only in the separate P2P build.
 #[cfg(feature = "p2p-poc")]
 pub mod p2p;
+#[cfg(feature = "p2p-poc")]
+pub mod p2p_room;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320;

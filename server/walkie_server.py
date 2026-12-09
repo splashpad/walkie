@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -36,7 +37,7 @@ class ApiError(Exception):
 
 
 class Store:
-    def __init__(self, path, admin_token, invite=None, relay_url=None, moq_key=None):
+    def __init__(self, path, admin_token, invite=None, relay_url=None, moq_key=None, p2p_enabled=False):
         if len(admin_token) < 32:
             raise ValueError('WALKIE_ADMIN_TOKEN must contain at least 32 characters')
         if invite is not None and len(invite) < 16:
@@ -62,6 +63,8 @@ class Store:
         self.admin_hash = digest(admin_token)
         self.lock = threading.RLock()
         self.join_attempts = []
+        self.p2p_enabled = p2p_enabled
+        self.p2p_sessions = {}  # Ephemeral signaling only; never media or persisted offers.
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
@@ -120,6 +123,82 @@ class Store:
     def channels(self, include_archived=False):
         return [dict(r) for r in self.db.execute('SELECT id,name,kind,position,archived FROM channels ' + ('' if include_archived else 'WHERE archived=0 ') + 'ORDER BY position,id')]
 
+    def p2p_evict(self, now):
+        members = {r['id'] for r in self.db.execute('SELECT id FROM members WHERE revoked=0')}
+        channels = {r['id'] for r in self.db.execute("SELECT id FROM channels WHERE kind='voice' AND archived=0")}
+        self.p2p_sessions = {key: value for key, value in self.p2p_sessions.items()
+                             if value['expires_at'] > now and value['member_id'] in members
+                             and value['room_id'] in channels}
+
+    def p2p_snapshot(self, session, now):
+        self.p2p_evict(now)
+        names = {r['id']: r['name'] for r in self.db.execute('SELECT id,name FROM members WHERE revoked=0')}
+        peers = []
+        for peer in self.p2p_sessions.values():
+            if peer['room_id'] == session['room_id'] and peer['session_id'] != session['session_id']:
+                peers.append({**{key: peer[key] for key in ('session_id', 'identity', 'member_id', 'endpoint_id', 'expires_at')},
+                              'name': names[peer['member_id']], 'addresses': list(peer['addresses'])})
+        return {**{key: session[key] for key in ('session_id', 'identity', 'room_id', 'expires_at')},
+                'transport': 'p2p-direct', 'lease_seconds': 30, 'peers': peers}
+
+    def p2p_dispatch(self, path, member, data):
+        # Called only under Store.lock, after normal bearer authentication. Registering an
+        # endpoint key here is not proof of possession; peers must verify it in QUIC.
+        if not self.p2p_enabled:
+            raise ApiError(503, 'Experimental P2P voice is disabled')
+        if not isinstance(data, dict):
+            raise ApiError(400, 'JSON object required')
+        now = int(time.time())
+        if path == '/api/voice/p2p/join':
+            channel_id = string(data, 'channel_id', 32)
+            endpoint_id = data.get('endpoint_id')
+            if not isinstance(endpoint_id, str) or not re.fullmatch(r'[0-9a-f]{64}', endpoint_id):
+                raise ApiError(400, 'endpoint_id must be 64 lowercase hexadecimal characters')
+            addresses = p2p_addresses(data.get('addresses'))
+            channel = self.db.execute("SELECT id FROM channels WHERE id=? AND kind='voice' AND archived=0", (channel_id,)).fetchone()
+            if not channel:
+                raise ApiError(400, 'Unknown voice channel')
+            self.p2p_evict(now)
+            for session in self.p2p_sessions.values():
+                if session['endpoint_id'] == endpoint_id:
+                    if session['member_id'] != member['id'] or session['room_id'] != channel_id:
+                        raise ApiError(409, 'Endpoint already registered')
+                    session.update(addresses=addresses, expires_at=now + 30)
+                    return self.p2p_snapshot(session, now)
+            sessions = list(self.p2p_sessions.values())
+            if len(sessions) >= 128:
+                raise ApiError(429, 'P2P session limit reached')
+            if sum(s['member_id'] == member['id'] for s in sessions) >= 2:
+                raise ApiError(429, 'Member P2P session limit reached (2)')
+            if sum(s['room_id'] == channel_id for s in sessions) >= 4:
+                raise ApiError(429, 'Room P2P session limit reached (4)')
+            session = {'session_id': secrets.token_hex(16), 'identity': member['id'] + '-' + secrets.token_hex(8),
+                       'member_id': member['id'], 'endpoint_id': endpoint_id, 'addresses': addresses,
+                       'room_id': channel_id, 'expires_at': now + 30}
+            self.p2p_sessions[session['session_id']] = session
+            return self.p2p_snapshot(session, now)
+        session_id = data.get('session_id')
+        if not isinstance(session_id, str) or not re.fullmatch(r'[0-9a-f]{32}', session_id):
+            raise ApiError(400, 'session_id must be 32 lowercase hexadecimal characters')
+        session = self.p2p_sessions.get(session_id)
+        if session and session['member_id'] != member['id']:
+            raise ApiError(403, 'Session belongs to another member')
+        if path == '/api/voice/p2p/leave':
+            self.p2p_sessions.pop(session_id, None)
+            self.p2p_evict(now)
+            return {'ok': True}
+        # Inspect the owned session before eviction so an archived room gives a useful
+        # terminal response. Already evicted sessions, like unknown IDs, return 404.
+        channel = self.db.execute('SELECT archived,kind FROM channels WHERE id=?', (session['room_id'],)).fetchone() if session else None
+        self.p2p_evict(now)
+        if session and channel and channel['archived']:
+            raise ApiError(410, 'Voice channel was archived')
+        if session_id not in self.p2p_sessions:
+            raise ApiError(404, 'P2P session not found or expired')
+        addresses = p2p_addresses(data['addresses']) if 'addresses' in data else session['addresses']
+        session.update(addresses=addresses, expires_at=now + 30)
+        return self.p2p_snapshot(session, now)
+
     def _dispatch(self, method, path, token, data, web_admin=False):
         if method == 'GET' and path == '/health':
             return {'ok': True, 'service': 'walkie', 'api_version': 1}
@@ -136,6 +215,8 @@ class Store:
             self.db.execute('INSERT INTO members(id,name,role,token_hash) VALUES (?,?,?,?)', (member_id, name, 'member', digest(new_token)))
             return {'token': new_token, 'member': {'id': member_id, 'name': name, 'role': 'member'}}
         member = {'id': 'parent', 'name': 'Parent', 'role': 'admin'} if web_admin else self.auth(token)
+        if method == 'POST' and path in ('/api/voice/p2p/join', '/api/voice/p2p/poll', '/api/voice/p2p/leave'):
+            return self.p2p_dispatch(path, member, data)
         if method == 'POST' and path == '/api/voice/join':
             channel_id = string(data, 'channel_id', 32)
             channel = self.db.execute("SELECT id FROM channels WHERE id=? AND kind='voice' AND archived=0", (channel_id,)).fetchone()
@@ -239,6 +320,33 @@ class Store:
                 self.db.execute("UPDATE messages SET deleted=1,body='' WHERE id=?", (message_id,))
                 return {'ok': True}
         raise ApiError(404, 'Not found')
+
+
+def p2p_addresses(values):
+    """Numeric socket addresses only: no DNS, wildcards, scopes, or multicast."""
+    if not isinstance(values, list) or not 1 <= len(values) <= 8:
+        raise ApiError(400, 'addresses must contain 1 to 8 numeric socket addresses')
+    result = []
+    for value in values:
+        if not isinstance(value, str) or len(value) > 64:
+            raise ApiError(400, 'Invalid P2P address')
+        match = re.fullmatch(r'\[([0-9a-fA-F:.]+)\]:([0-9]{1,5})|([0-9.]+):([0-9]{1,5})', value)
+        if not match:
+            raise ApiError(400, 'Use numeric IP:port addresses (brackets for IPv6)')
+        host, port = (match[1], match[2]) if match[1] else (match[3], match[4])
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            raise ApiError(400, 'Invalid P2P IP address')
+        if (address.version == 6) != bool(match[1]):
+            raise ApiError(400, 'Use brackets only for IPv6 addresses')
+        effective = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped else address
+        if effective.is_multicast or effective.is_unspecified or str(effective) == '255.255.255.255' or not 1 <= int(port) <= 65535:
+            raise ApiError(400, 'P2P address must be unicast with a nonzero port')
+        canonical = f'[{address}]:{int(port)}' if address.version == 6 else f'{address}:{int(port)}'
+        if canonical not in result:
+            result.append(canonical)
+    return result
 
 
 def b64(value):
@@ -363,7 +471,8 @@ def main():
     if key_path:
         with open(key_path) as key_file:
             moq_key = json.load(key_file)
-    store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'), os.environ.get('WALKIE_MOQ_RELAY_URL') or None, moq_key)
+    store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'), os.environ.get('WALKIE_MOQ_RELAY_URL') or None, moq_key,
+                  p2p_enabled=os.environ.get('WALKIE_P2P_ENABLED') == '1')
     web_auth = WebAuth(os.environ.get('WALKIE_WEB_PASSWORD_HASH'), os.environ.get('WALKIE_PUBLIC_ORIGIN'))
     server = make_server(store, os.environ.get('WALKIE_HOST', '127.0.0.1'), int(os.environ.get('WALKIE_PORT', '8787')), web_auth)
     print('Walkie family API started; credentials and request logging disabled.', flush=True)

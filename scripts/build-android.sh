@@ -25,9 +25,15 @@ export ANDROID_NDK_HOME
 
 # A persistent /root/.android Docker volume keeps debug updates installable
 # without uninstalling the previous build (and losing its session).
-cargo build --locked --release --lib -p walkie-client --target "$rust_target"
+features=()
+artifact_suffix=""
+if [[ "${WALKIE_P2P_POC:-0}" == "1" ]]; then
+    features=(--features p2p-poc)
+    artifact_suffix="-p2p"
+fi
+cargo build --locked --release --lib -p walkie-client --target "$rust_target" "${features[@]}"
 mkdir -p "android/jniLibs/$WALKIE_ANDROID_ABI" artifacts
 cp "${CARGO_TARGET_DIR:-target}/$rust_target/release/libwalkie.so" "android/jniLibs/$WALKIE_ANDROID_ABI/"
 (cd android && bash ./gradlew --no-daemon assembleDebug)
-cp android/app/build/outputs/apk/debug/app-debug.apk "artifacts/walkie-$output_arch-debug.apk"
-echo "APK: artifacts/walkie-$output_arch-debug.apk"
+cp android/app/build/outputs/apk/debug/app-debug.apk "artifacts/walkie-$output_arch$artifact_suffix-debug.apk"
+echo "APK: artifacts/walkie-$output_arch$artifact_suffix-debug.apk"

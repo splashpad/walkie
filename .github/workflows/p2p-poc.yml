@@ -23,6 +23,8 @@ jobs:
       - name: Test actual direct QUIC peers (no external relays)
         run: cargo test --locked -p walkie-voice --features p2p-poc
       - name: Build synthetic peer probe
-        run: cargo build --locked -p walkie-voice --features p2p-poc --example p2p_probe
+        run: cargo build --locked -p walkie-voice --features p2p-poc --examples
       - name: Prove two separate processes exchange media directly
         run: python3 scripts/test-p2p-probe.py
+      - name: Prove authenticated three-client room without a media relay
+        run: python3 scripts/test-p2p-room.py

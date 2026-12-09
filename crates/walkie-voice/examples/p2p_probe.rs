@@ -20,18 +20,14 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() == 6,
-        "usage: p2p_probe <direct|internet> <bind-ip:port> <my-new-offer.json> <trusted-peer-offer.json> <room>"
+        "usage: p2p_probe direct <bind-ip:port> <my-new-offer.json> <trusted-peer-offer.json> <room>"
     );
     let mode = match args[1].as_str() {
         "direct" => NetworkMode::DirectOnly,
-        "internet" => NetworkMode::Internet,
-        _ => anyhow::bail!("expected direct or internet"),
+        _ => anyhow::bail!("expected direct; media relays are disabled"),
     };
     let bind: SocketAddr = args[2].parse()?;
     let peer = Peer::bind(bind, &args[5], mode, Duration::from_secs(300)).await?;
-    if matches!(mode, NetworkMode::Internet) {
-        peer.online().await?;
-    }
     // Never overwrite an old offer: explicitly remove stale public offers first.
     let temporary = format!("{}.{}.tmp", args[3], std::process::id());
     let mut offer_file = fs::OpenOptions::new()

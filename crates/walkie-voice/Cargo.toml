@@ -6,7 +6,7 @@ license = "MIT"
 
 [features]
 default = []
-p2p-poc = ["moq-native/iroh", "dep:serde_json"]
+p2p-poc = ["moq-native/iroh", "dep:serde_json", "dep:serde", "dep:reqwest"]
 
 [dependencies]
 anyhow = "1"
@@ -16,7 +16,13 @@ moq-native = { version = "=0.18.0", default-features = false, features = ["quinn
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
 url = "2"
 serde_json = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
 
 [[example]]
 name = "p2p_probe"
+required-features = ["p2p-poc"]
+
+[[example]]
+name = "p2p_room_probe"
 required-features = ["p2p-poc"]

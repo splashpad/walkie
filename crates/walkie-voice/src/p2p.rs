@@ -1,4 +1,4 @@
-//! Opt-in two-peer MoQ/iroh experiment. Not a replacement for server membership.
+//! Opt-in direct peer-mesh MoQ/iroh experiment. Not a replacement for server membership.
 //! Exchange public offers through a trusted channel: an offer's key is the peer
 //! you authorize, not merely a routing hint. No public discovery is enabled.
 use super::*;
@@ -8,12 +8,10 @@ use tokio::time::{Instant, timeout};
 
 pub use iroh::EndpointAddr as Offer;
 
-/// DirectOnly has no iroh relay or public discovery. Internet mode explicitly
-/// permits n0 rendezvous / encrypted relay fallback; it is not "relay free".
+/// No iroh relay, public discovery, or media fallback is enabled.
 #[derive(Clone, Copy, Debug)]
 pub enum NetworkMode {
     DirectOnly,
-    Internet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +22,36 @@ pub enum Route {
     Closed,
 }
 
+const MAX_PAIRINGS: usize = 4;
+const MAX_HANDSHAKES: usize = 8;
+type Inbox = tokio::sync::mpsc::Sender<ConnectionLease>;
+type Registry = Arc<Mutex<HashMap<iroh::EndpointId, Option<Inbox>>>>;
+
+// Owns a slot for the entire pair/call lifetime. Cancellation at any await
+// removes authorization; queued connections close when their receiver drops.
+struct Registration {
+    registry: Registry,
+    id: iroh::EndpointId,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.registry.lock().unwrap().remove(&self.id);
+    }
+}
+
+struct ConnectionLease(iroh::endpoint::Connection);
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        self.0.close(0_u32.into(), b"pair released");
+    }
+}
+
 pub struct Peer {
     endpoint: iroh::Endpoint,
     room: String,
     deadline: Instant,
+    registry: Registry,
+    dispatcher: tokio::task::JoinHandle<()>,
 }
 
 impl Peer {
@@ -58,16 +82,24 @@ impl Peer {
             .bind_addr(bind)?
             .relay_mode(match mode {
                 NetworkMode::DirectOnly => iroh::RelayMode::Disabled,
-                NetworkMode::Internet => iroh::RelayMode::Default,
             })
             .alpns(vec![b"moq-lite-03".to_vec()])
             .transport_config(transport)
             .bind()
             .await?;
+        let deadline = Instant::now() + lifetime;
+        let registry = Registry::default();
+        let dispatcher = tokio::spawn(dispatch_incoming(
+            endpoint.clone(),
+            registry.clone(),
+            deadline,
+        ));
         Ok(Self {
             endpoint,
             room: room.into(),
-            deadline: Instant::now() + lifetime,
+            deadline,
+            registry,
+            dispatcher,
         })
     }
 
@@ -81,12 +113,6 @@ impl Peer {
             }
         }
         offer
-    }
-
-    /// In Internet mode, wait for a relay address before exchanging offers.
-    pub async fn online(&self) -> Result<()> {
-        timeout(Duration::from_secs(15), self.endpoint.online()).await?;
-        Ok(())
     }
 
     /// Both endpoints call this with the OTHER endpoint's trusted offer.
@@ -106,26 +132,31 @@ impl Peer {
         status(VoiceStatus::Connecting);
         let expected = remote.id;
         let dialer = self.endpoint.id().as_bytes() < expected.as_bytes();
-        let connection = timeout(Duration::from_secs(15), async {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        {
+            let mut registry = self.registry.lock().unwrap();
+            ensure!(
+                !registry.contains_key(&expected),
+                "peer already paired or pending"
+            );
+            ensure!(registry.len() < MAX_PAIRINGS, "peer limit reached");
+            registry.insert(expected, if dialer { None } else { Some(tx) });
+        }
+        let registration = Registration {
+            registry: self.registry.clone(),
+            id: expected,
+        };
+        let lease = timeout(Duration::from_secs(15), async {
             if dialer {
-                Ok::<_, anyhow::Error>(self.endpoint.connect(remote, b"moq-lite-03").await?)
+                Ok::<_, anyhow::Error>(ConnectionLease(
+                    self.endpoint.connect(remote, b"moq-lite-03").await?,
+                ))
             } else {
-                loop {
-                    let incoming = self.endpoint.accept().await.context("endpoint closed")?;
-                    // Sequential, bounded handshakes: no unbounded task fan-out.
-                    let conn = match timeout(Duration::from_secs(2), async { incoming.await }).await
-                    {
-                        Ok(Ok(conn)) => conn,
-                        _ => continue,
-                    };
-                    if conn.remote_id() == expected {
-                        break Ok(conn);
-                    }
-                    conn.close(1_u32.into(), b"not authorized");
-                }
+                rx.recv().await.context("endpoint closed")
             }
         })
         .await??;
+        let connection = lease.0.clone();
         ensure!(connection.remote_id() == expected, "peer identity mismatch");
         // Room binding precedes MoQ setup. This bounded preface is Walkie-PoC
         // specific, not an interoperable generic MoQ endpoint handshake.
@@ -210,12 +241,54 @@ impl Peer {
             handle,
             connection,
             task,
+            _registration: registration,
+            _lease: lease,
         })
     }
 
     pub async fn close(&self) {
+        self.dispatcher.abort();
+        self.registry.lock().unwrap().clear();
         self.endpoint.close().await;
     }
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.dispatcher.abort();
+        self.registry.lock().unwrap().clear();
+        // Endpoint's final owner closes the socket; dispatcher cancellation
+        // drops its clone and aborts all pending handshake tasks.
+    }
+}
+
+async fn dispatch_incoming(endpoint: iroh::Endpoint, registry: Registry, deadline: Instant) {
+    let mut handshakes = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = handshakes.join_next(), if !handshakes.is_empty() => {},
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break; };
+                if handshakes.len() >= MAX_HANDSHAKES {
+                    incoming.refuse();
+                    continue;
+                }
+                let registry = registry.clone();
+                handshakes.spawn(async move {
+                    // TLS identity is only available after handshake. Never
+                    // expose room or MoQ/media to an unregistered identity.
+                    let Ok(Ok(connection)) = timeout(Duration::from_secs(2), async { incoming.await }).await else { return; };
+                    let lease = ConnectionLease(connection);
+                    let sender = registry.lock().unwrap().get_mut(&lease.0.remote_id()).and_then(Option::take);
+                    if let Some(sender) = sender {
+                        // Single-item inbox, nonblocking: duplicates are closed.
+                        let _ = sender.try_send(lease);
+                    }
+                });
+            }
+        }
+    }
+    registry.lock().unwrap().clear();
 }
 
 /// Keep this owner alive while using cloned audio handles. Dropping it stops
@@ -224,6 +297,8 @@ pub struct Call {
     pub handle: VoiceHandle,
     connection: iroh::endpoint::Connection,
     task: tokio::task::JoinHandle<()>,
+    _registration: Registration,
+    _lease: ConnectionLease,
 }
 impl Call {
     /// Reports the CURRENT selected path, not whether a direct path merely exists.
@@ -415,6 +490,89 @@ mod tests {
         .await
         .unwrap();
         drop(b_call);
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn three_peer_mesh_concurrent_pairing_and_independent_leave() {
+        let (a, b, c) = (peer("mesh").await, peer("mesh").await, peer("mesh").await);
+        let counts: Vec<_> = (0..6).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let callback = |index: usize, expected: String| {
+            let count = counts[index].clone();
+            move |id: String, pcm: Vec<i16>| {
+                assert_eq!(id, expected);
+                assert_eq!(pcm, vec![1234; FRAME_SAMPLES]);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // All three links negotiate simultaneously: two incoming accepts on
+        // the highest-key endpoint used to race and reject each other's keys.
+        let (ab, ac, ba, bc, ca, cb) = tokio::try_join!(
+            a.pair(b.offer(), callback(0, b.offer().id.to_string()), |_| {}),
+            a.pair(c.offer(), callback(1, c.offer().id.to_string()), |_| {}),
+            b.pair(a.offer(), callback(2, a.offer().id.to_string()), |_| {}),
+            b.pair(c.offer(), callback(3, c.offer().id.to_string()), |_| {}),
+            c.pair(a.offer(), callback(4, a.offer().id.to_string()), |_| {}),
+            c.pair(b.offer(), callback(5, b.offer().id.to_string()), |_| {}),
+        )
+        .unwrap();
+        for call in [&ab, &ac, &ba, &bc, &ca, &cb] {
+            call.handle.set_muted(false);
+            assert_eq!(call.route(), Route::Direct);
+        }
+        tokio::join!(
+            frames(&ab, 35),
+            frames(&ac, 35),
+            frames(&ba, 35),
+            frames(&bc, 35),
+            frames(&ca, 35),
+            frames(&cb, 35)
+        );
+        for count in &counts {
+            assert!(count.load(Ordering::SeqCst) >= 5);
+        }
+        drop(ab);
+        drop(ac);
+        a.close().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before_bc = counts[3].load(Ordering::SeqCst);
+        let before_cb = counts[5].load(Ordering::SeqCst);
+        tokio::join!(frames(&bc, 20), frames(&cb, 20));
+        assert!(counts[3].load(Ordering::SeqCst) >= before_bc + 5);
+        assert!(counts[5].load(Ordering::SeqCst) >= before_cb + 5);
+        assert_eq!(bc.route(), Route::Direct);
+        assert_eq!(cb.route(), Route::Direct);
+        drop((ba, bc, ca, cb));
+        b.close().await;
+        c.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_pair_removes_authorization_and_allows_retry() {
+        let (a, b) = (peer("cancel").await, peer("cancel").await);
+        let (listener, dialer) = if a.offer().id.as_bytes() > b.offer().id.as_bytes() {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        assert!(
+            timeout(
+                Duration::from_millis(25),
+                listener.pair(dialer.offer(), |_, _| {}, |_| {})
+            )
+            .await
+            .is_err()
+        );
+        assert!(listener.registry.lock().unwrap().is_empty());
+        let (left, right) = tokio::try_join!(
+            listener.pair(dialer.offer(), |_, _| {}, |_| {}),
+            dialer.pair(listener.offer(), |_, _| {}, |_| {})
+        )
+        .unwrap();
+        drop((left, right));
+        assert!(listener.registry.lock().unwrap().is_empty());
+        assert!(dialer.registry.lock().unwrap().is_empty());
         a.close().await;
         b.close().await;
     }
