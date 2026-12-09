@@ -1,4 +1,4 @@
-name: P2P transport PoC
+name: Peer voice
 on:
   pull_request:
   push:
@@ -18,12 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
-      - name: Test default voice transport (no experimental feature)
-        run: cargo test --locked -p walkie-voice
       - name: Test actual direct QUIC peers (no external relays)
-        run: cargo test --locked -p walkie-voice --features p2p-poc
+        run: cargo test --locked -p walkie-voice
       - name: Build synthetic peer probe
-        run: cargo build --locked -p walkie-voice --features p2p-poc --examples
+        run: cargo build --locked -p walkie-voice --examples
       - name: Prove two separate processes exchange media directly
         run: python3 scripts/test-p2p-probe.py
       - name: Prove authenticated three-client room without a media relay

@@ -15,7 +15,7 @@ const date = value => value ? new Date(value * 1000).toLocaleString() : 'Legacy 
 async function refresh() { state = await api('state'); $('login').hidden = true; $('dashboard').hidden = false; render(); }
 function render() {
   const channels = state.channels, active = channels.filter(c => !c.archived);
-  $('stats').replaceChildren(...[[active.length,'active channels'],[state.members.filter(m=>!m.revoked).length,'approved people'],[state.voice_configured?'Ready':'Not configured','voice relay']].map(([v,l])=>{const n=node('div',undefined,'stat');n.append(node('strong',String(v)),node('span',l));return n;}));
+  $('stats').replaceChildren(...[[active.length,'active channels'],[state.members.filter(m=>!m.revoked).length,'approved people'],[state.voice_configured?'Ready':'Not configured','peer voice']].map(([v,l])=>{const n=node('div',undefined,'stat');n.append(node('strong',String(v)),node('span',l));return n;}));
   $('channel-list').replaceChildren(...channels.map(c => {
     const form=node('form',undefined,'card channel'+(c.archived?' archived':''));const name=node('input');name.value=c.name;name.maxLength=32;name.required=true;name.setAttribute('aria-label','Name for '+c.name);
     const order=node('input');order.type='number';order.min='0';order.max='10000';order.value=c.position;order.required=true;order.setAttribute('aria-label','Order for '+c.name);

@@ -23,7 +23,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='walkie-p2p-room-') as temporary:
         directory = Path(temporary)
         admin = secrets.token_urlsafe(48)
-        store = Store(str(directory / 'test.sqlite3'), admin, p2p_enabled=True)
+        store = Store(str(directory / 'test.sqlite3'), admin)
         server = make_server(store, host='127.0.0.1', port=0)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -52,14 +52,14 @@ def main():
                     raise RuntimeError('Failed to join test member')
                 tokens.append(member['token'])
             status, _ = post('/api/voice/join', {'channel_id': 'voice'}, tokens[0])
-            if status != 503:
-                raise RuntimeError('Expected legacy media relay to be unavailable (503)')
+            if status != 404:
+                raise RuntimeError('Removed media-relay endpoint must return 404')
             config = directory / 'probe.json'
             descriptor = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w') as stream:
                 json.dump({'server': origin, 'channel_id': 'voice', 'tokens': tokens}, stream)
             subprocess.run([str(probe), str(config)], cwd=ROOT, timeout=90, check=True)
-            print('Isolated three-client P2P probe passed; legacy relay unavailable (503).')
+            print('Isolated three-client P2P probe passed; media-relay endpoint absent (404).')
         finally:
             server.shutdown()
             server.server_close()

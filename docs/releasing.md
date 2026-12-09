@@ -1,10 +1,5 @@
 # Release checklist
 
-> **P2P default:** normal client/APK builds now use direct peer voice; see
-> [P2P architecture and acceptance](p2p-poc.md). Relay grants, relay-specific
-> audience limits and five-minute relay revocation windows below apply only to
-> explicitly selected legacy builds. Phone and cross-network acceptance is pending.
-
 Version metadata is preparation, not a published release. Tag and publish only
 after verifying the exact distributable and its upgrade path.
 
@@ -37,10 +32,9 @@ after verifying the exact distributable and its upgrade path.
 
 ## Documented limitations
 
-Voice is foreground-only and transport-encrypted, not end-to-end encrypted against
-the relay operator. Revocation blocks new grants immediately, while existing voice
-grants can last up to five minutes. The current participant display can omit a
-revoked member during that window; it is not a guarantee of the complete audience.
-The 32-peer receive limit is not partitioned by member, so one member's multiple
-sessions can consume that capacity. See [architecture](architecture.md) and
-[voice transport](voice.md) for other behavior and limits.
+Voice is foreground-only, direct peer QUIC with server-trusted identity discovery.
+Four sessions per room; PCM rather than Opus. Roster polling is every two seconds
+with a four-second HTTP timeout; the first failure tears down media. Crashed
+presence expires after 30 seconds. No media fallback exists. General NAT traversal
+and real-phone microphone/playback, lifecycle, and battery acceptance remain
+pending. See [voice architecture and acceptance](voice.md).

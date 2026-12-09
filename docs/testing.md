@@ -23,8 +23,8 @@ Use a private network / VPN and a self-hosted server with trusted HTTPS. Run tes
 6. Mute and leave. Background the app while connected and verify audio stops.
    Rejoin after returning. Voice is foreground-only, not a background call.
 7. Parent: create an invite, use it once, and remove a disposable member. That
-   member must lose API access. Previously issued voice grants expire within
-   five minutes; the app also disconnects on the next failed membership poll.
+   member must lose API access. Peer voice must disconnect on the next failed membership poll; other peers
+   must remove it from their rosters. Test active audio, not just the UI.
 8. Sign out, force-stop/reopen, and verify the app stays signed out.
 
 ## Current limits
@@ -43,9 +43,10 @@ Use a private network / VPN and a self-hosted server with trusted HTTPS. Run tes
 ## Verification layers
 
 Server integration tests use real HTTP and persistent SQLite. Rust tests cover
-URL validation and MoQ frame handling; opt-in relay tests exchange frames between
-two actual clients over trusted TLS/QUIC and verify invalid JWT rejection. Those
-tests are not a substitute for Android launch and microphone/speaker validation.
+direct QUIC pairing, peer identity/room rejection, mute, expiry, cancellation,
+concurrent mesh and frame handling. The three-client probe tests authenticated
+HTTP discovery plus actual direct media. These are not a substitute for Android
+launch and physical microphone/speaker validation.
 APK handoff notes must distinguish emulator tests from physical-phone audio tests.
 
 ## Keyboard and small-screen layout

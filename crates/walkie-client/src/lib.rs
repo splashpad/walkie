@@ -48,20 +48,6 @@ struct Channel {
     name: String,
     kind: String,
 }
-fn legacy_channels() -> Vec<Channel> {
-    [
-        ("general", "General", "text"),
-        ("gaming", "Gaming", "text"),
-        ("voice", "Voice", "voice"),
-    ]
-    .into_iter()
-    .map(|(id, name, kind)| Channel {
-        id: id.into(),
-        name: name.into(),
-        kind: kind.into(),
-    })
-    .collect()
-}
 fn reconcile_channel(channels: &[Channel], current: &mut String) {
     if !channels.iter().any(|c| c.id == *current) {
         *current = channels.first().map(|c| c.id.clone()).unwrap_or_default();
@@ -73,7 +59,7 @@ struct State {
     me: Member,
     members: Vec<Member>,
     messages: Vec<Message>,
-    #[serde(default = "legacy_channels")]
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
@@ -674,81 +660,57 @@ fn worker(
                     continue;
                 }
                 {
-                    #[cfg(not(feature = "p2p"))]
-                    let result = api(
-                        &client,
-                        &session,
-                        "/api/voice/join",
-                        Some(json!({"channel_id":channel})),
-                    );
-                    #[cfg(feature = "p2p")]
-                    let result: Result<serde_json::Value, String> = Ok(json!({}));
-                    match result {
-                        Ok(_grant) => {
-                            if !start_audio() {
-                                update(&ui, |w| {
-                                    w.set_voice_status(
-                                        "Allow microphone access, then tap Join voice again."
-                                            .into(),
-                                    )
-                                });
-                                continue;
+                    if !start_audio() {
+                        update(&ui, |w| {
+                            w.set_voice_status(
+                                "Allow microphone access, then tap Join voice again.".into(),
+                            )
+                        });
+                        continue;
+                    }
+                    mic.store(false, Ordering::Relaxed);
+                    let config = walkie_voice::p2p_room::RoomConfig {
+                        server: session.server.clone(),
+                        token: session.token.clone(),
+                        channel_id: channel.clone(),
+                    };
+                    use walkie_voice::p2p_room::spawn as spawn_voice;
+                    let sender = tx.clone();
+                    let current = generation;
+                    let pcm_room = room.clone();
+                    let event_room = room.clone();
+                    match spawn_voice(
+                        config,
+                        move |peer, samples| {
+                            pcm_room.lock().unwrap().audio(current, &peer, &samples);
+                            play_pcm(peer, samples);
+                        },
+                        move |event| {
+                            event_room.lock().unwrap().event(current, &event);
+                            if !matches!(event, walkie_voice::VoiceStatus::PeerMuted(_, _)) {
+                                let _ = sender.send(Command::VoiceEvent(current, event));
                             }
-                            mic.store(false, Ordering::Relaxed);
-                            #[cfg(not(feature = "p2p"))]
-                            let config = walkie_voice::VoiceConfig {
-                                relay_url: _grant["relay_url"].as_str().unwrap_or_default().into(),
-                                token: _grant["token"].as_str().unwrap_or_default().into(),
-                                identity: _grant["identity"].as_str().unwrap_or_default().into(),
-                            };
-                            #[cfg(feature = "p2p")]
-                            let config = walkie_voice::p2p_room::RoomConfig {
-                                server: session.server.clone(),
-                                token: session.token.clone(),
-                                channel_id: channel.clone(),
-                            };
-                            #[cfg(feature = "p2p")]
-                            use walkie_voice::p2p_room::spawn as spawn_voice;
-                            #[cfg(not(feature = "p2p"))]
-                            use walkie_voice::spawn as spawn_voice;
-                            let sender = tx.clone();
-                            let current = generation;
-                            let pcm_room = room.clone();
-                            let event_room = room.clone();
-                            match spawn_voice(
-                                config,
-                                move |peer, samples| {
-                                    pcm_room.lock().unwrap().audio(current, &peer, &samples);
-                                    play_pcm(peer, samples);
-                                },
-                                move |event| {
-                                    event_room.lock().unwrap().event(current, &event);
-                                    if !matches!(event, walkie_voice::VoiceStatus::PeerMuted(_, _))
-                                    {
-                                        let _ = sender.send(Command::VoiceEvent(current, event));
-                                    }
-                                },
-                            ) {
-                                Ok(handle) => {
-                                    room.lock().unwrap().handle = Some(handle.clone());
-                                    install_voice(Some(handle.clone()), mic.clone());
-                                    voice = Some(handle);
-                                    voice_started = Instant::now();
-                                    update(&ui, |w| {
-                                        w.set_in_voice(true);
-                                        w.set_mic_on(false);
-                                        w.set_voice_status("Connecting…".into());
-                                    });
-                                }
-                                Err(_) => {
-                                    stop_audio();
-                                    update(&ui, |w| {
-                                        w.set_voice_status("Couldn't start voice. Check your server configuration.".into())
-                                    });
-                                }
-                            }
+                        },
+                    ) {
+                        Ok(handle) => {
+                            room.lock().unwrap().handle = Some(handle.clone());
+                            install_voice(Some(handle.clone()), mic.clone());
+                            voice = Some(handle);
+                            voice_started = Instant::now();
+                            update(&ui, |w| {
+                                w.set_in_voice(true);
+                                w.set_mic_on(false);
+                                w.set_voice_status("Connecting…".into());
+                            });
                         }
-                        Err(e) => update(&ui, move |w| w.set_voice_status(e.into())),
+                        Err(_) => {
+                            stop_audio();
+                            update(&ui, |w| {
+                                w.set_voice_status(
+                                    "Couldn't start voice. Check your server configuration.".into(),
+                                )
+                            });
+                        }
                     }
                 }
             }
@@ -759,20 +721,8 @@ fn worker(
                 use walkie_voice::VoiceStatus::*;
                 let msg = match event {
                     Connecting => "Connecting…".into(),
-                    Connected => {
-                        if cfg!(feature = "p2p") {
-                            "P2P room joined — waiting for direct peers".into()
-                        } else {
-                            "Connected".into()
-                        }
-                    }
-                    PeerJoined(_) => {
-                        if cfg!(feature = "p2p") {
-                            "Direct peer connected".into()
-                        } else {
-                            "Someone joined.".into()
-                        }
-                    }
+                    Connected => "Room joined — waiting for peers".into(),
+                    PeerJoined(_) => "Voice connected".into(),
                     PeerLeft(_) => "Someone left.".into(),
                     PeerMuted(_, _) => continue,
                     Error(e) => e,
@@ -907,11 +857,11 @@ mod tests {
         assert_eq!(current, "");
     }
     #[test]
-    fn legacy_cache_upgrades_but_empty_server_channels_stay_empty() {
+    fn missing_or_empty_channels_do_not_invent_rooms() {
         let old =
             json!({"self":{"id":"x","name":"Kid","role":"member"},"members":[],"messages":[]});
         let state: State = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(state.channels.len(), 3);
+        assert!(state.channels.is_empty());
         let mut empty = old;
         empty["channels"] = json!([]);
         let state: State = serde_json::from_value(empty).unwrap();

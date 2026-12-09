@@ -5,7 +5,6 @@ services:
       dockerfile: Dockerfile.server
     restart: unless-stopped
     environment:
-      WALKIE_P2P_ENABLED: ${WALKIE_P2P_ENABLED:-1}
       WALKIE_ADMIN_TOKEN: ${WALKIE_ADMIN_TOKEN:?Set a random admin token of at least 32 characters}
       WALKIE_INVITE: ${WALKIE_INVITE:?Set a random single-use bootstrap invite of at least 16 characters}
       WALKIE_WEB_PASSWORD_HASH: ${WALKIE_WEB_PASSWORD_HASH:-}

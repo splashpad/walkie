@@ -1,140 +1,114 @@
-# Walkie voice transport
+# Direct peer-to-peer voice
 
-> **P2P default:** normal client/APK builds now use direct peer voice; see
-> [P2P architecture and acceptance](p2p-poc.md). Relay grants, relay-specific
-> audience limits and five-minute relay revocation windows below apply only to
-> explicitly selected legacy builds. Phone and cross-network acceptance is pending.
+Direct peer voice is the only architecture. There are no transport feature flags,
+alternate app IDs, relay service, or media-relay fallback. Physical-phone
+acceptance remains a separate release gate.
 
-Walkie uses the actual [MoQ](https://moq.dev/) protocol over verified-TLS
-WebTransport/QUIC, not a WebRTC substitute or a simulated call. The native
-transport crate is separate from Slint and Android audio device code.
+## Architecture
 
-## API and wire format
-
-`walkie_voice::spawn(VoiceConfig { relay_url, token, identity }, on_pcm, on_status)`
-returns a cloneable `VoiceHandle`. `send_pcm(Vec<i16>)` takes **320 mono signed
-16-bit samples at 16 kHz** (20 ms). Call only while the microphone toggle is enabled. Voice starts muted. Call
-`shutdown()` when leaving the room, logging out, losing microphone permission,
-or moving the application to background. Dropping every handle also stops it.
-
-Playback callback is `(peer_identity, samples)`. It runs on a networking thread;
-it must enqueue immediately, never wait for an audio device. The application
-owns microphone permission, capture, playback, mixing and bounded jitter queues.
-Status callbacks run off the UI thread too.
-
-Each publisher has its own broadcast and one track named
-`walkie.pcm-s16le.16000.mono.v1`. Each independent MoQ group contains exactly one
-frame: 8-byte Unix millisecond timestamp, followed by 640 bytes of signed
-little-endian PCM. The send slot holds only the latest frame. Maximum discovered
-peers is 32. The receiver discards malformed/reordered frames and drains an initial
-150 ms of frames to avoid a cached burst on join. It estimates each peer's clock
-offset from minimum observed transit delay, then drops frames with more than
-500 ms of additional delay. Independent device wall clocks need not match.
-This is a lightweight jitter policy, not a full adaptive jitter buffer.
-
-PCM is intentionally simple for the current transport: approximately 256 kbit/s per
-active speaker before transport overhead. This is not Opus, browser Hang codec
-compatibility, or an end-to-end encrypted protocol. TLS protects links; a trusted
-self-hosted relay can access audio. Android attempts AcousticEchoCanceler when
-supported; on-device effectiveness is unverified. Headphones are recommended.
-
-## Self-hosting and private access
-
-Pin upstream `moq-relay` **0.13.0**. Client dependencies are pinned `moq-net`
-**0.1.18** and `moq-native` **0.18.0** (Quinn). These use the same MoQ protocol
-generation. The newest 0.22 API is substantially different; upgrade all components
-with interoperability testing rather than independently replacing pins.
-
-The Walkie server grants a short-lived token at `POST /api/voice/join` only to
-an authenticated approved family member. It returns `relay_url`, `token`,
-`identity`, and `expires_at`. Configure the relay with the server's signing JWK;
-**do not enable anonymous/public publish or subscribe**. The JWT uses upstream
-`root`, `put`, `get`, and `exp` fields: namespace root scopes the family room,
-`put: [identity]` limits the member's broadcast, and `get: [""]` permits discovery
-and listening inside that room. An unguessable URL is not authorization.
-
-Use a CA-trusted TLS certificate and expose the relay's QUIC UDP port. A normal
-HTTP reverse proxy does not forward QUIC. Supply `https://relay.example/...`
-including the room namespace to the client. This crate rejects plaintext,
-embedded credentials, and query/fragment-bearing relay URLs, and never disables
-certificate verification. Android uses bundled Mozilla roots if the optional
-platform verifier JNI is not initialized. No token or authenticated URL is logged
-or exposed in status messages. Do not put tokens in proxy access logs.
-
-The grant lasts five minutes. Expiry/revocation behavior is enforced by the relay;
-the application obtains a fresh grant and rejoins at 240 seconds, resetting mute.
-Server membership revocation prevents further grants; existing access lasts no
-longer than the already-issued grant. The transport does not reconnect indefinitely
-with a revoked/expired token.
-
-## Verification boundaries
-
-Unit tests cover PCM wire roundtrip, stale/malformed-frame rejection, secure URL
-validation, and delivery through real in-process MoQ broadcast/track primitives.
-Opt-in integration tests exercise two clients through a real authenticated relay.
-Use a dedicated test namespace and a trusted TLS certificate. Network and emulator
-checks do **not** prove microphone/playback behavior on two physical devices;
-validate that separately before release. See the [testing checklist](testing.md).
-
-### Relay container
-
-Build `docker build -f crates/walkie-voice/relay.Dockerfile -t walkie-relay:0.13.0 .`.
-The repository includes `compose.voice.yaml`, an optional overlay that mounts the
-same JWK into the API and relay. Set `WALKIE_MOQ_RELAY_URL` (for example
-`https://relay.example:4443/family/voice`), `WALKIE_RELAY_BIND_IP` (LAN/VPN interface),
-and optionally `WALKIE_RELAY_PORT` (default 4443). Then:
-
-```sh
-docker compose -f compose.yaml -f compose.voice.yaml up -d --build
+```mermaid
+flowchart LR
+    A[Phone A] <-->|MoQ over authenticated QUIC| B[Phone B]
+    A <-->|HTTPS membership and discovery| S[Walkie API behind Cloudflare Tunnel]
+    B <-->|HTTPS membership and discovery| S
 ```
 
-Provision `tls/fullchain.pem`, `tls/privkey.pem`, and `secrets/relay.jwk` first;
-see [server setup](server.md) for key generation. Mount TLS and JWK read-only,
-readable by UID 10001. Keep containing host secret directories private; do not
-commit credentials. Issue the certificate for the relay hostname before starting.
-A domain-specific certificate directory mount preserves atomic certificate renewal;
-never mount the entire reverse-proxy certificate store. The relay watches the
-mounted directory for renewal changes. If using copied files, replace both files
-on renewal and restart the relay; copying once is not a renewal solution.
+The server manages invites, channels, membership and expiring peer discovery.
+**No media passes through the Walkie server or Cloudflare Tunnel.** There is no
+Walkie or iroh media-relay fallback. An unreachable peer fails visibly.
+Existing members keep polling for membership/revocation; the control plane is
+not a media intermediary. Cloudflare-compatible HTTPS signaling is implemented;
+authenticated join/poll/leave through a deployed Cloudflare Tunnel has also passed.
+This validates the control plane, not off-tailnet media.
 
-An opt-in real-network test is available with `WALKIE_TEST_RELAY` and
-`WALKIE_TEST_TOKEN`: `cargo test -p walkie-voice --test relay -- --ignored`.
-Use a dedicated test namespace; its test token must authorize the broadcasts
-`alice` and `bob`. The tests exchange PCM between two clients and reject an
-invalid JWT. Never print test tokens into logs.
+The initial phone test setup uses Tailscale for reachable peer addresses. A direct
+iroh connection over Tailscale can still use DERP underneath: this does **not**
+prove independent public-internet NAT traversal. Removing Tailscale requires a
+separate direct-only NAT traversal investigation, and some restrictive networks
+may not permit direct connectivity at all.
 
-### File permissions for Compose
+## Implemented boundaries
 
-The API and relay run as different non-root users. The overlay adds a shared
-supplementary host group to both. Set `WALKIE_SECRETS_GID=$(id -g)` in your shell
-or `.env`, make `secrets/relay.jwk` and the TLS certificate/key group-readable
-(`chmod 640`), and give their group traverse permission on the mounted TLS
-directory (`chmod 750 tls`). Use `chgrp` to assign that same host group when
-needed. Never make the private key world-readable. Secret and TLS paths are
-excluded from git and Docker build contexts.
+- One Android package `io.splashpad.walkie`, labeled **Walkie**.
+- Existing pinned MoQ protocol; each connection publishes and subscribes directly.
+  PCM is mono 16 kHz, 320 samples every 20 ms. No peer forwards others' media.
+- Fresh ephemeral endpoint keys, TLS key verification, explicit allowed-peer
+  registry, room preface, deterministic dialer selection and bounded timeouts.
+- A single incoming dispatcher supports concurrent pairings. Unknown keys are
+  rejected before room negotiation/media; cancelled pairs release authorization.
+- Authenticated HTTPS join/poll/leave. Server presence is ephemeral, survives no
+  restart, expires after 30 seconds, and is bounded to four sessions per room,
+  two per member and 128 globally. Same-room snapshots only.
+- Numeric address candidates only, maximum eight. Hostnames, unspecified,
+  multicast/broadcast and zero-port candidates are rejected. Session IDs in
+  rosters are generation identifiers, not credentials; ownership uses member auth.
+- HTTP registration binds a claimed key to the authenticated member; possession
+  is subsequently verified by QUIC peers, not proven by the HTTP request itself.
+- Five-minute endpoint lifetime; the app refreshes every four minutes and returns
+  to muted. Roster removals terminate connections.
 
-## Participants and speaking indicators
+PCM costs approximately 256 kbit/s per recipient per speaker before overhead;
+mesh fan-out increases upload and battery costs. Opus is separate follow-up work.
 
-Voice rooms show circular initials avatars with server member names. Presence comes
-from authenticated MoQ broadcast announcements, not the HTTP member list or a
-join-grant request. The server grants an exact publish identity
-`<member-id>-<16 random hex characters>`; clients resolve only that exact format
-against the authenticated membership list. Separate devices appear separately.
+## Build and test
 
-An additional `walkie.presence.v1` track carries two bytes: version `1` followed
-by `1` (muted) or `0` (unmuted). Its initial state is muted, and changes are
-published even without audio. Old clients remain compatible; their mute state is
-unknown, shown as “Connected”, never guessed as muted.
+Use a development machine, never the production host:
 
-Speaking rings use PCM RMS activity above 350 (signed 16-bit scale), with a 400 ms
-hold. This is sound activity, not speech recognition. A muted indicator suppresses
-the ring. Participant state is in-memory only and cleared on departure, disconnect,
-room change, sign-out, and grant rotation; generation checks reject stale callbacks.
-Only people connected to the current room are shown, after joining it. Custom
-photo uploads and a room preview before joining are not implemented.
+```sh
+python3 -m unittest discover -s server -p 'test_*.py'
+cargo test --locked -p walkie-voice --lib
+cargo build --locked -p walkie-voice --examples
+python3 scripts/test-p2p-probe.py target/debug/examples/p2p_probe
+python3 scripts/test-p2p-room.py
+bash scripts/build-android.sh
+```
 
-## Experimental peer-to-peer transport
+The Android build needs the documented SDK/NDK environment (or
+`scripts/Dockerfile.android`). Output is `artifacts/walkie-arm64-debug.apk`.
+Peer signaling is always available to authenticated members of voice channels.
+No media relay URL, signing key, or P2P enablement flag is required.
 
-The opt-in [`p2p-poc` experiment](p2p-poc.md) exchanges the same audio/presence
-tracks between two key-authenticated peers using iroh. It is a library/probe PoC,
-not an Android option; the released app and default relay transport are unchanged.
+The raw probe accepts only `direct`, and requires fresh trusted offer files:
+
+```sh
+# Two terminals; synthetic audio only, no microphone/speaker.
+target/debug/examples/p2p_probe direct 127.0.0.1:0 /tmp/alice.json /tmp/bob.json test-room
+target/debug/examples/p2p_probe direct 127.0.0.1:0 /tmp/bob.json /tmp/alice.json test-room
+```
+
+Public offers include network addresses; do not post them publicly. The offer key
+is the authorization target. The probe requires at least 450 matching frames over
+approximately ten seconds and reports the actual selected connection route.
+
+## Evidence and promotion gates
+
+On Omarchy, the direct transport suite passes 13 tests, including concurrent
+three-peer mesh, independent departure, cancelled pairing/retry, unknown-key and
+wrong-room rejection, mute, expiry and teardown. The server suite passes 25 tests,
+including peer authorization/lease/capacity cases. Initial two-process probes
+received 490 frames each. The authenticated three-client HTTPS test received
+1,490 matching frames per client in 15 seconds, verified initial mute, and kept
+the remaining pair exchanging 199 frames each over four seconds after a departure.
+These are automated/synthetic tests, not phone audio.
+
+Room signaling polls every two seconds with a four-second request timeout.
+The first HTTP/auth failure tears down the room (fail closed); roster removal
+revokes callbacks before dropping transports. A crashed process may retain a
+server presence slot until its 30-second lease expires. The client permits three
+connection attempts per peer session, then requires a user rejoin.
+
+Before declaring production acceptance:
+
+1. **Passed:** authenticated discovery/media with three synthetic peers.
+2. Build/install the APK; test joining, microphone permission, mute,
+   background/lock teardown and four-minute refresh on real phones.
+3. Two phones: same Wi-Fi, different Wi-Fi, cellular/Wi-Fi, then a blocked direct
+   path. The last case must fail clearly, not silently route media via the server.
+4. Three physical phones and a sustained 30-minute call: every pair connected,
+   simultaneous speakers, reconnects, latency, gaps, CPU and battery.
+5. Revocation, room archive and signaling outage must fail closed within the
+   documented lease boundary; no stale or cross-room media authorization.
+6. **Control plane passed:** Cloudflare-hosted auth and join/poll/leave. Media
+   between physical endpoints on separate networks remains unverified.
+7. Record results and review before releasing to all users. Do not claim general NAT
+   traversal, production readiness or physical-audio validation from loopback tests.

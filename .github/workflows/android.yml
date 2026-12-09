@@ -10,14 +10,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - transport: p2p
-            artifact: walkie-arm64-debug
-          - transport: relay
-            artifact: walkie-arm64-legacy-debug
     steps:
       - uses: actions/checkout@v4
       - name: Free unused hosted-runner toolchains
@@ -35,14 +27,11 @@ jobs:
           # Keep the output directory runner-owned for the checksum step.
           mkdir -p artifacts
           docker run --rm \
-            -e WALKIE_VOICE_TRANSPORT=${{ matrix.transport }} \
             -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
             -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
             -v "$PWD:/workspace" walkie-android bash -euc '
               python3 -m unittest discover -s server -p "test_*.py"
-              features=()
-              if [ "$WALKIE_VOICE_TRANSPORT" = relay ]; then features=(--no-default-features); fi
-              cargo test --locked --workspace "${features[@]}"
+              cargo test --locked --workspace
               # Native tests are complete; Android uses the separate release profile.
               cargo clean --profile dev
               df -h /workspace
@@ -50,14 +39,14 @@ jobs:
               df -h /workspace
             '
       - name: Record APK checksum
-        run: sha256sum artifacts/${{ matrix.artifact }}.apk > artifacts/${{ matrix.artifact }}.apk.sha256
+        run: sha256sum artifacts/walkie-arm64-debug.apk > artifacts/walkie-arm64-debug.apk.sha256
       - name: Report remaining disk space
         if: always()
         run: df -h /
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: walkie-arm64-debug
           path: |
-            artifacts/${{ matrix.artifact }}.apk
-            artifacts/${{ matrix.artifact }}.apk.sha256
+            artifacts/walkie-arm64-debug.apk
+            artifacts/walkie-arm64-debug.apk.sha256
           if-no-files-found: error

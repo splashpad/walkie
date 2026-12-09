@@ -25,7 +25,7 @@ Rust + Slint, inspired by [Flectar Mail's client architecture](https://github.co
 - [Architecture and current limitations](docs/architecture.md)
 - [Self-hosting](docs/server.md)
 - [Secure parent web dashboard](docs/admin.md)
-- [Voice protocol and relay](docs/voice.md)
+- [Direct peer voice](docs/voice.md)
 - [Build an Android APK](docs/build.md)
 - [Testing](docs/testing.md) and [release checklist](docs/releasing.md)
 
@@ -50,7 +50,7 @@ flowchart LR
 | --- | --- |
 | Rust + Slint client | Native UI, background API work, session/cache files and durable retry IDs. No WebView. |
 | Android platform bridge | Microphone permission, capture, speaker playback and audio mixing through JNI. |
-| Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and voice grants. No third-party Python dependencies. |
+| Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and peer discovery. No third-party Python dependencies. |
 | Direct P2P mesh | Authenticated voice between peers; four sessions per room. No media relay fallback. |
 | HTTPS proxy / Cloudflare Tunnel | Carries API signaling only; peer media never traverses this route. |
 
@@ -63,7 +63,7 @@ Each pair exchanges MoQ audio directly over QUIC. Microphones start muted;
 leaving or backgrounding ends voice. Audio is currently 16 kHz mono PCM in 20 ms
 frames, not Opus. Endpoint refresh reconnects and remutes at roughly four minutes.
 Cloudflare Tunnel can carry signaling, but does not supply peer NAT traversal.
-Cross-network phone acceptance remains pending; see [P2P status](docs/p2p-poc.md).
+Cross-network phone acceptance remains pending; see [P2P status](docs/voice.md).
 
 ### Who controls channels?
 
@@ -75,7 +75,7 @@ The **server is authoritative**. Channels are persisted in SQLite and returned b
 - Connected apps pick up changes on their next state refresh. If the selected room is
   archived, the app switches to an available channel; an empty server shows a waiting screen.
 - Switching channels stops any active voice capture. Each voice channel gets its own
-  scoped MoQ namespace. Archived channels cannot accept new messages or voice grants.
+  scoped MoQ namespace. Archived channels cannot accept new messages or peer registrations.
 - All approved members currently share all active channels. Per-channel permissions are
   not implemented.
 
@@ -109,7 +109,7 @@ The base Compose binds chat/signaling to loopback and enables P2P discovery.
 Add trusted HTTPS (including an explicitly configured Cloudflare Tunnel) before
 connecting phones. The native client rejects plain HTTP. Peers also need direct
 network reachability; unreachable media does not silently fall back to a relay.
-The optional `compose.voice.yaml` overlay supports explicit legacy clients only.
+There is one server and one client transport; no relay service is needed.
 
 ## First login
 
@@ -121,7 +121,7 @@ Existing random codes remain valid under their original rules. Enrollment is rat
 The random `WALKIE_INVITE` above is the legacy bootstrap invite; parent-generated codes
 use the phrase format automatically, without requiring an APK update.
 
-Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against your server/relay.
+Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against a compromised identity-discovery server.
 
 ## Development
 

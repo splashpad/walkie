@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Walkie family server. Python 3.11+, no third-party dependencies."""
-import base64
 import hashlib
 import hmac
 import ipaddress
@@ -12,7 +11,6 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from invite_words import WORDS
 from admin_auth import WebAuth, AuthError, COOKIE, MAX_AGE
@@ -37,33 +35,14 @@ class ApiError(Exception):
 
 
 class Store:
-    def __init__(self, path, admin_token, invite=None, relay_url=None, moq_key=None, p2p_enabled=False):
+    def __init__(self, path, admin_token, invite=None):
         if len(admin_token) < 32:
             raise ValueError('WALKIE_ADMIN_TOKEN must contain at least 32 characters')
         if invite is not None and len(invite) < 16:
             raise ValueError('WALKIE_INVITE must contain at least 16 characters')
-        self.relay_url, self.moq_key = relay_url, moq_key
-        if bool(relay_url) != bool(moq_key):
-            raise ValueError('Configure both MoQ relay URL and signing key')
-        if relay_url:
-            url = urlsplit(relay_url)
-            if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment or not url.path.strip('/'):
-                raise ValueError('MoQ relay URL must be HTTPS with a room namespace path and no credentials/query')
-            if any(part in ('.', '..', '') for part in url.path.strip('/').split('/')) or '%' in url.path:
-                raise ValueError('MoQ namespace must be a simple path without escapes')
-            self.moq_root = url.path.strip('/')
-            if moq_key.get('kty') != 'oct' or moq_key.get('alg') != 'HS256':
-                raise ValueError('MoQ key must be an HS256 oct JWK')
-            try:
-                self.moq_secret = base64.urlsafe_b64decode(moq_key['k'] + '=' * (-len(moq_key['k']) % 4))
-            except (KeyError, ValueError):
-                raise ValueError('Invalid MoQ JWK key')
-            if len(self.moq_secret) < 32:
-                raise ValueError('MoQ signing key must have at least 32 bytes')
         self.admin_hash = digest(admin_token)
         self.lock = threading.RLock()
         self.join_attempts = []
-        self.p2p_enabled = p2p_enabled
         self.p2p_sessions = {}  # Ephemeral signaling only; never media or persisted offers.
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -144,8 +123,6 @@ class Store:
     def p2p_dispatch(self, path, member, data):
         # Called only under Store.lock, after normal bearer authentication. Registering an
         # endpoint key here is not proof of possession; peers must verify it in QUIC.
-        if not self.p2p_enabled:
-            raise ApiError(503, 'P2P voice is disabled')
         if not isinstance(data, dict):
             raise ApiError(400, 'JSON object required')
         now = int(time.time())
@@ -217,28 +194,6 @@ class Store:
         member = {'id': 'parent', 'name': 'Parent', 'role': 'admin'} if web_admin else self.auth(token)
         if method == 'POST' and path in ('/api/voice/p2p/join', '/api/voice/p2p/poll', '/api/voice/p2p/leave'):
             return self.p2p_dispatch(path, member, data)
-        if method == 'POST' and path == '/api/voice/join':
-            channel_id = string(data, 'channel_id', 32)
-            channel = self.db.execute("SELECT id FROM channels WHERE id=? AND kind='voice' AND archived=0", (channel_id,)).fetchone()
-            if not channel:
-                raise ApiError(400, 'Unknown voice channel')
-            if not self.relay_url:
-                raise ApiError(503, 'Voice relay is not configured on this server')
-            now = int(time.time())
-            identity = member['id'] + '-' + secrets.token_hex(8)
-            header = {'alg': 'HS256', 'typ': 'JWT'}
-            if self.moq_key.get('kid'):
-                header['kid'] = self.moq_key['kid']
-            # Keep the legacy voice namespace compatible; other rooms are siblings,
-            # never descendants which an old default-room grant could subscribe to.
-            root = self.moq_root if channel_id == 'voice' else self.moq_root.rpartition('/')[0] + '/walkie-channels/' + channel_id
-            root = root.lstrip('/')
-            claims = {'root': root, 'put': [identity], 'get': [''], 'iat': now, 'exp': now + 300}
-            unsigned = b64(json.dumps(header, separators=(',', ':')).encode()) + '.' + b64(json.dumps(claims, separators=(',', ':')).encode())
-            jwt = unsigned + '.' + b64(hmac.new(self.moq_secret, unsigned.encode(), hashlib.sha256).digest())
-            relay = urlsplit(self.relay_url)
-            relay_url = relay._replace(path='/' + root).geturl()
-            return {'relay_url': relay_url, 'token': jwt, 'identity': identity, 'member_id': member['id'], 'presence_version': 1, 'expires_at': now + 300, 'room_id': channel_id}
         if method == 'GET' and path == '/api/state':
             messages = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id JOIN channels c ON c.id=m.channel_id WHERE m.deleted=0 AND c.archived=0 ORDER BY m.id DESC LIMIT 100').fetchall()
             members = self.db.execute('SELECT id,name,role FROM members WHERE revoked=0 ORDER BY rowid').fetchall()
@@ -264,7 +219,7 @@ class Store:
                 messages = self.db.execute('SELECT m.*,u.name FROM messages m JOIN members u ON u.id=m.member_id WHERE m.deleted=0 ORDER BY m.id DESC LIMIT 200').fetchall()
                 invites = [dict(r) for r in self.db.execute('SELECT rowid AS id,used,revoked,expires_at,created_at FROM invites ORDER BY rowid DESC LIMIT 100')]
                 return {'channels': self.channels(True), 'members': [dict(r) for r in self.db.execute('SELECT id,name,role,revoked FROM members ORDER BY rowid')],
-                        'invites': invites, 'messages': [self.message(r) for r in reversed(messages)], 'voice_configured': bool(self.relay_url)}
+                        'invites': invites, 'messages': [self.message(r) for r in reversed(messages)], 'voice_configured': True}
             if method == 'POST' and path == '/api/admin/channels/create':
                 name = string(data, 'name', 32)
                 kind = data.get('kind')
@@ -348,9 +303,6 @@ def p2p_addresses(values):
             result.append(canonical)
     return result
 
-
-def b64(value):
-    return base64.urlsafe_b64encode(value).rstrip(b'=').decode()
 
 def string(data, key, maximum):
     value = data.get(key)
@@ -466,13 +418,7 @@ def make_server(store, host='127.0.0.1', port=8787, web_auth=None):
 
 def main():
     path = os.environ.get('WALKIE_DB', 'walkie.sqlite3')
-    key_path = os.environ.get('WALKIE_MOQ_KEY_FILE')
-    moq_key = None
-    if key_path:
-        with open(key_path) as key_file:
-            moq_key = json.load(key_file)
-    store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'), os.environ.get('WALKIE_MOQ_RELAY_URL') or None, moq_key,
-                  p2p_enabled=os.environ.get('WALKIE_P2P_ENABLED') == '1')
+    store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'))
     web_auth = WebAuth(os.environ.get('WALKIE_WEB_PASSWORD_HASH'), os.environ.get('WALKIE_PUBLIC_ORIGIN'))
     server = make_server(store, os.environ.get('WALKIE_HOST', '127.0.0.1'), int(os.environ.get('WALKIE_PORT', '8787')), web_auth)
     print('Walkie family API started; credentials and request logging disabled.', flush=True)

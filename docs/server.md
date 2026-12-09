@@ -1,6 +1,6 @@
 # Self-hosting Walkie
 
-Walkie is a small, invitation-only family server. Python 3.11+ and SQLite; no Python dependencies. Text chat is stored on your server, not end-to-end encrypted. The API issues scoped voice grants but does not itself relay media: deploy the authenticated MoQ relay described below alongside it.
+Walkie is a small, invitation-only family server. Python 3.11+ and SQLite; no Python dependencies. Text chat is stored on your server, not end-to-end encrypted. The API supplies authenticated peer discovery; voice media flows directly between clients.
 
 ## Start locally
 
@@ -93,37 +93,15 @@ python3 -m unittest discover -s server -v
 
 Tests exercise real loopback HTTP: authentication, single-use invitations, role checks, revocation, message validation, restart persistence, idempotency/conflict handling, moderation deletion, and bounded history.
 
-## Optional private MoQ voice authorization
+## Peer voice signaling
 
-The voice transport targets `moq-relay 0.13.0` / `moq-token 0.6` claims. Configure the API with `WALKIE_MOQ_RELAY_URL=https://relay.example.com/family/voice` and `WALKIE_MOQ_KEY_FILE=/private/path/relay.jwk`. Generate a **separate** signing key on the host (never reuse the admin token):
+Peer discovery is always enabled for authenticated members of active voice channels.
+The server implements POST `/api/voice/p2p/join`, `/poll`, and `/leave`, with
+30-second ephemeral leases and a four-session room limit. No media, relay signing
+key, or media UDP listener is hosted by this service. `/api/voice/join` is removed.
 
-```sh
-umask 077
-python3 - <<'PY'
-import base64, json, secrets
-with open('relay.jwk', 'x') as output:
-    json.dump({'kty':'oct','alg':'HS256','kid':'walkie','key_ops':['sign','verify'],
-               'k':base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode()}, output)
-PY
-```
-
-Give the API and relay access to that same private file. Start the pinned relay with `--auth-key /private/path/relay.jwk`, valid TLS certificates trusted by Android, and **no `--auth-public` or public subscription/publishing options**. Install and start the pinned relay using its verified flag names:
-
-```sh
-cargo install moq-relay --version 0.13.0 --locked --no-default-features --features quinn
-moq-relay --server-bind '[::]:4443' \
-  --tls-cert /cert/fullchain.pem --tls-key /cert/privkey.pem \
-  --auth-key /private/path/relay.jwk
-```
-
-For that port the API URL is `https://relay.example.com:4443/family/voice`. A standard HTTP reverse proxy is not automatically a QUIC/WebTransport relay: voice needs its own correctly routed UDP/TLS endpoint. Do not use the public demo relay for children's rooms. The base Compose file runs text service only; to enable voice, explicitly mount the key read-only in the API container, set the two MoQ variables there, and deploy the authenticated relay separately.
-
-Authenticated members call `POST /api/voice/join` with `{"channel_id":"voice"}`. Response:
-
-```json
-{"relay_url":"https://relay.example.com/family/voice","token":"<short-lived JWT>","identity":"<member-id>-<random-session-id>","expires_at":1800000000,"room_id":"voice"}
-```
-
-The client connects to `relay_url` with the grant in the `jwt` query parameter. The JWT uses `root=family/voice`, `put=[identity]`, `get=[""]`, and a five-minute expiration. It permits publishing only under that member's unique session path and subscribing within the configured family namespace. The signing secret never goes to clients. Keep relay/access logs from recording JWT query strings. No relay configuration returns HTTP 503, and the UI must report voice unavailable rather than claim a connection.
-
-Revocation prevents fresh voice grants immediately; an already-issued grant remains usable for at most five minutes. Pinned relay 0.13.0 closes sessions at credential expiration. Clients must request a new grant/reconnect when expiration is reached. Voice is transport encrypted, not end-to-end encrypted against the relay operator. This server's unit tests verify signature, expiry, scopes, and revoked-member denial; they do not prove microphone, device playback, or real relay connectivity.
+A Cloudflare Tunnel can publish the HTTP service on port 8787 behind trusted HTTPS.
+Only configure public exposure with the machine owner's explicit approval. Keep
+bearer authentication and the parent dashboard's separate password enabled.
+Cloudflare carries chat/signaling only; peer-to-peer QUIC requires reachable peer
+addresses, and general cross-NAT connectivity is not yet verified. See [voice](voice.md).

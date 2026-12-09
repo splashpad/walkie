@@ -158,7 +158,7 @@ impl Peer {
         .await??;
         let connection = lease.0.clone();
         ensure!(connection.remote_id() == expected, "peer identity mismatch");
-        // Room binding precedes MoQ setup. This bounded preface is Walkie-PoC
+        // Room binding precedes MoQ setup. This bounded preface is Walkie
         // specific, not an interoperable generic MoQ endpoint handshake.
         if let Err(error) = timeout(
             Duration::from_secs(3),

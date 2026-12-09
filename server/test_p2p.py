@@ -13,7 +13,7 @@ class P2PSignalingTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.db_path = str(Path(temporary.name) / 'test.sqlite3')
-        self.store = Store(self.db_path, ADMIN, p2p_enabled=True)
+        self.store = Store(self.db_path, ADMIN)
         self.clock = patch('walkie_server.time.time', return_value=1800000000)
         self.now = self.clock.start()
         self.addCleanup(self.clock.stop)
@@ -48,7 +48,7 @@ class P2PSignalingTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         return result
 
-    def test_disabled_by_default_and_auth_required(self):
+    def test_signaling_available_by_default_but_auth_required(self):
         default = Store(':memory:', ADMIN)
         self.addCleanup(default.db.close)
         for action in ('join', 'poll', 'leave'):
@@ -57,7 +57,10 @@ class P2PSignalingTests(unittest.TestCase):
                 self.assertEqual(self.call(action, {}, token='invalid')[0], 401)
                 with self.assertRaises(ApiError) as caught:
                     default.dispatch('POST', '/api/voice/p2p/' + action, ADMIN, {})
-                self.assertEqual(caught.exception.status, 503)
+                self.assertEqual(caught.exception.status, 400)
+
+        joined = default.dispatch('POST', '/api/voice/p2p/join', ADMIN, {'channel_id': 'voice', 'endpoint_id': 'a' * 64, 'addresses': ['127.0.0.1:4444']})
+        self.assertEqual(joined['transport'], 'p2p-direct')
 
     def test_join_contract_and_cross_room_nondisclosure(self):
         first = self.joined()
@@ -182,7 +185,7 @@ class P2PSignalingTests(unittest.TestCase):
 
     def test_restart_does_not_preserve_presence(self):
         first = self.joined()
-        fresh = Store(self.db_path, ADMIN, p2p_enabled=True)
+        fresh = Store(self.db_path, ADMIN)
         self.addCleanup(fresh.db.close)
         with self.assertRaises(ApiError) as caught:
             fresh.dispatch('POST', '/api/voice/p2p/poll', ADMIN, {'session_id': first['session_id']})
