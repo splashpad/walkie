@@ -24,6 +24,8 @@ jobs:
       - name: Test server and Rust, then build APK
         run: |
           df -h /
+          # Keep the output directory runner-owned for the checksum step.
+          mkdir -p artifacts
           docker run --rm \
             -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
             -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
@@ -36,11 +38,15 @@ jobs:
               bash scripts/build-android.sh
               df -h /workspace
             '
+      - name: Record APK checksum
+        run: sha256sum artifacts/walkie-arm64-debug.apk > artifacts/walkie-arm64-debug.apk.sha256
       - name: Report remaining disk space
         if: always()
         run: df -h /
       - uses: actions/upload-artifact@v4
         with:
           name: walkie-arm64-debug
-          path: artifacts/walkie-arm64-debug.apk
+          path: |
+            artifacts/walkie-arm64-debug.apk
+            artifacts/walkie-arm64-debug.apk.sha256
           if-no-files-found: error

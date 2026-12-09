@@ -48,12 +48,12 @@ This is password authentication, not MFA or SSO.
 To rotate the password, replace its hash and recreate/restart the API. Store it in a
 password manager. Recovery is through the self-hosted configuration, not email reset.
 
-## Compatibility and voice boundaries
+## Voice boundaries and backups
 
-Existing member sessions, invitations and message IDs survive the additive SQLite
-migration. Use a current client for custom channel discovery. The default voice room retains its legacy namespace.
-Additional voice rooms receive separate sibling namespaces and scoped five-minute JWTs.
-Archiving or revoking blocks new grants immediately; existing grants last up to five minutes.
+Voice membership is scoped to each channel. Archiving or revoking prevents new
+peer registrations immediately; running clients stop media on the next failed
+membership poll. Peers remove revoked sessions from their rosters. Polls run every
+two seconds with a four-second timeout; crashed presence expires after 30 seconds.
 
 Before upgrades, use SQLite's backup API, including WAL state—not just a copy of the main
 `.sqlite3` file. Build on a development machine and deploy image-only on the runtime host.

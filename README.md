@@ -2,7 +2,7 @@
 
 **Your people. Your place.** A small, native, invite-only hangout for family and friends.
 
-Walkie for Android includes server-managed text and voice channels, four-word invites, live voice avatars/speaking indicators, and an authenticated parent web dashboard. Self-host the chat server and the MoQ relay. No public signup, discovery feed or stranger DMs.
+Walkie for Android includes server-managed text and voice channels, four-word invites, live voice avatars/speaking indicators, and an authenticated parent web dashboard. Self-host the HTTPS chat/signaling server; voice flows directly between peers. No public signup, discovery feed or stranger DMs.
 
 ## Screenshots
 
@@ -25,7 +25,7 @@ Rust + Slint, inspired by [Flectar Mail's client architecture](https://github.co
 - [Architecture and current limitations](docs/architecture.md)
 - [Self-hosting](docs/server.md)
 - [Secure parent web dashboard](docs/admin.md)
-- [Voice protocol and relay](docs/voice.md)
+- [Direct peer voice](docs/voice.md)
 - [Build an Android APK](docs/build.md)
 - [Testing](docs/testing.md) and [release checklist](docs/releasing.md)
 
@@ -42,27 +42,28 @@ flowchart LR
     Core <-->|HTTPS JSON: chat, membership, invites| Caddy[Caddy reverse proxy]
     Caddy <--> API[Python API]
     API <--> DB[(SQLite)]
-    API -->|Short-lived room-scoped JWT| Core
-    Voice <-->|QUIC / WebTransport over UDP| Relay[Authenticated MoQ relay]
-    Other[Other approved clients] <--> Relay
+    API <-->|Expiring authenticated peer discovery| Core
+    Voice <-->|Direct authenticated QUIC / MoQ| Other[Other approved clients]
 ```
 
 | Component | Responsibility |
 | --- | --- |
 | Rust + Slint client | Native UI, background API work, session/cache files and durable retry IDs. No WebView. |
 | Android platform bridge | Microphone permission, capture, speaker playback and audio mixing through JNI. |
-| Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and voice grants. No third-party Python dependencies. |
-| MoQ relay | Authenticated live voice forwarding, separate from chat storage. Uses a shared signing key with the API. |
-| Caddy | Trusted HTTPS for the API. Voice uses a separate UDP endpoint, not the HTTP reverse-proxy route. |
+| Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and peer discovery. No third-party Python dependencies. |
+| Direct P2P mesh | Authenticated voice between peers; four sessions per room. No media relay fallback. |
+| HTTPS proxy / Cloudflare Tunnel | Carries API signaling only; peer media never traverses this route. |
 
 **Text flow:** the app posts messages over HTTPS and polls state approximately every
 two seconds. The server returns the latest 100 messages; the app caches them locally.
 Pending sends keep their idempotency key across retries/restarts to avoid duplicate messages.
 
-**Voice flow:** the app requests a five-minute, room-scoped JWT from the API, then
-connects directly to the private MoQ relay. Audio is currently 16 kHz mono PCM in
-20 ms frames, not Opus. Microphones start muted; leaving or backgrounding ends voice.
-Grant refresh reconnects and remutes at roughly four minutes.
+**Voice flow:** authenticated HTTPS discovery provides short-lived peer membership.
+Each pair exchanges MoQ audio directly over QUIC. Microphones start muted;
+leaving or backgrounding ends voice. Audio is currently 16 kHz mono PCM in 20 ms
+frames, not Opus. Membership renews without reconnecting or changing the microphone state.
+Cloudflare Tunnel can carry signaling, but does not supply peer NAT traversal.
+Cross-network phone acceptance remains pending; see [P2P status](docs/voice.md).
 
 ### Who controls channels?
 
@@ -74,7 +75,7 @@ The **server is authoritative**. Channels are persisted in SQLite and returned b
 - Connected apps pick up changes on their next state refresh. If the selected room is
   archived, the app switches to an available channel; an empty server shows a waiting screen.
 - Switching channels stops any active voice capture. Each voice channel gets its own
-  scoped MoQ namespace. Archived channels cannot accept new messages or voice grants.
+  isolated peer roster. Archived channels cannot accept new messages or peer registrations.
 - All approved members currently share all active channels. Per-channel permissions are
   not implemented.
 
@@ -104,7 +105,11 @@ export WALKIE_INVITE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(
 docker compose up -d --build
 ```
 
-The base Compose binds chat to loopback only. Add a trusted HTTPS reverse proxy and a private authenticated MoQ relay as documented before connecting phones. The native client intentionally rejects plain HTTP. Text can run without a relay; voice reports that it is unavailable rather than simulating a call. The optional `compose.voice.yaml` overlay builds the pinned relay and wires both services to your signing key; see the voice guide for TLS, interface binding and file permissions.
+The base Compose binds chat/signaling to loopback and enables P2P discovery.
+Add trusted HTTPS (including an explicitly configured Cloudflare Tunnel) before
+connecting phones. The native client rejects plain HTTP. Peers also need direct
+network reachability; unreachable media does not silently fall back to a relay.
+There is one server and one client transport; no relay service is needed.
 
 ## First login
 
@@ -113,10 +118,10 @@ Enter your HTTPS server, a nickname, and a single-use invite. The server owner c
 New parent-generated invitations use four familiar words. Spaces, hyphens and
 capitalization are interchangeable; phrases are single-use and expire after 48 hours.
 Existing random codes remain valid under their original rules. Enrollment is rate-limited.
-The random `WALKIE_INVITE` above is the legacy bootstrap invite; parent-generated codes
+The random `WALKIE_INVITE` above is the bootstrap invite; parent-generated codes
 use the phrase format automatically, without requiring an APK update.
 
-Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against your server/relay.
+Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against a compromised identity-discovery server.
 
 ## Development
 

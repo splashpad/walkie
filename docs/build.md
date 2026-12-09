@@ -15,6 +15,10 @@ docker run --rm \
   walkie-android
 ```
 
+The app uses direct P2P voice in the single `io.splashpad.walkie` package.
+Peer signaling is built into the server without an enablement flag.
+There is no automatic relay fallback.
+
 Output: `artifacts/walkie-arm64-debug.apk`. Preserve the `walkie-debug-signing`
 volume so test updates retain the same signature. The keystore is never committed.
 CI provides downloadable APK artifacts, not production-signed releases; ephemeral
@@ -48,3 +52,7 @@ Run builds, tests and emulators on a development machine. Deploy built images to
 your runtime host; keep SDKs, test fixtures and signing credentials out of the
 production service. The commands above produce debug APKs for development, not
 a signed store release. See the [release checklist](releasing.md).
+
+CI builds one APK on every PR and uploads it with a SHA-256 manifest. Download
+`walkie-arm64-debug` from the **Android APK** workflow on the PR's exact commit.
+These are debug-signed artifacts, not store releases. See [voice acceptance](voice.md).

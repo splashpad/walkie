@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import http.client
 import json
 import sqlite3
@@ -49,28 +47,20 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(self.request('/api/admin/channels/update', {'id':cid, 'archived':'yes'}, ADMIN)[0], 400)
         self.assertEqual(self.request('/api/admin/channels/create', {'name':'  ', 'kind':'text'}, ADMIN)[0], 400)
 
-    def test_room_grants_are_separate_and_archive_blocks_new_grants(self):
+    def test_voice_rooms_are_isolated_and_archiving_blocks_join(self):
         kid = self.join()['token']
-        self.store.relay_url = 'https://relay.example:4444/family/voice'
-        self.store.moq_root = 'family/voice'
-        self.store.moq_key = {'kid':'test'}
-        self.store.moq_secret = b'x'*32
         _, room = self.request('/api/admin/channels/create', {'name':'Game night','kind':'voice'}, ADMIN)
-        _, default = self.request('/api/voice/join', {'channel_id':'voice'}, kid)
-        _, custom = self.request('/api/voice/join', {'channel_id':room['id']}, kid)
-        decode = lambda token: json.loads(base64.urlsafe_b64decode(token.split('.')[1]+'==='))
-        self.assertEqual(decode(default['token'])['root'], 'family/voice')
-        self.assertEqual(decode(custom['token'])['root'], 'family/walkie-channels/'+room['id'])
-        self.assertTrue(custom['relay_url'].endswith('/family/walkie-channels/'+room['id']))
+        offer = lambda room_id, key: {'channel_id': room_id, 'endpoint_id': key * 64, 'addresses': ['127.0.0.1:49999']}
+        code, default = self.request('/api/voice/p2p/join', offer('voice', 'a'), kid)
+        self.assertEqual(code, 200)
+        code, custom = self.request('/api/voice/p2p/join', offer(room['id'], 'b'), kid)
+        self.assertEqual(code, 200)
         self.assertEqual(custom['room_id'], room['id'])
-        me = self.request('/api/state', token=kid)[1]['self']
-        self.assertEqual(custom['member_id'], me['id'])
-        self.assertEqual(custom['presence_version'], 1)
-        self.assertTrue(custom['identity'].startswith(me['id']+'-'))
-        self.assertEqual(decode(custom['token'])['put'], [custom['identity']])
+        self.assertEqual(custom['peers'], [])
+        self.assertEqual(default['peers'], [])
         self.assertEqual(self.request('/api/messages', {'channel_id':room['id'],'body':'no','client_id':'v'},kid)[0],400)
         self.request('/api/admin/channels/update', {'id':room['id'],'archived':True}, ADMIN)
-        self.assertEqual(self.request('/api/voice/join', {'channel_id':room['id']}, kid)[0],400)
+        self.assertEqual(self.request('/api/voice/p2p/join', offer(room['id'], 'c'), kid)[0],400)
 
     def test_invite_revocation_and_admin_state_excludes_secrets(self):
         _, created = self.request('/api/admin/invites', {}, ADMIN)

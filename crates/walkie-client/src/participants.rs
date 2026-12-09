@@ -78,7 +78,7 @@ impl Participants {
             mic && self.handle.as_ref().is_some_and(|h| h.is_speaking()),
         )];
         for (identity, peer) in &self.peers {
-            // The relay JWT authorizes the exact member-prefix + random session id.
+            // Authenticated discovery binds the member prefix to a peer session.
             // Never accept a display name claimed by a remote media publisher.
             let Some(member) = self
                 .members

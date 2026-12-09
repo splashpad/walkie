@@ -9,21 +9,14 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Direct peer transport: the only voice transport.
+pub mod p2p;
+pub mod p2p_room;
+
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320;
 const TRACK: &str = "walkie.pcm-s16le.16000.mono.v1";
 const PRESENCE_TRACK: &str = "walkie.presence.v1";
-const MAX_PEERS: usize = 32;
-
-#[derive(Clone)]
-pub struct VoiceConfig {
-    /// HTTPS WebTransport URL scoped to one room, supplied by the family server.
-    pub relay_url: String,
-    /// Short-lived relay JWT. Never log this or the authenticated URL.
-    pub token: String,
-    /// Unique broadcast identity authorized by the JWT's publish scope.
-    pub identity: String,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceStatus {
@@ -84,138 +77,6 @@ impl VoiceHandle {
     }
 }
 
-/// Starts a dedicated bounded-memory transport runtime. Callbacks run off the UI
-/// thread and must return quickly; playback should enqueue into a bounded mixer.
-/// Dropping all handles also stops the runtime. Explicit shutdown stops all clones.
-pub fn spawn(
-    config: VoiceConfig,
-    on_pcm: impl Fn(String, Vec<i16>) + Send + Sync + 'static,
-    on_status: impl Fn(VoiceStatus) + Send + Sync + 'static,
-) -> Result<VoiceHandle> {
-    let url = authenticated_url(&config)?;
-    let (muted_tx, muted_rx) = watch::channel(true);
-    let (pcm_tx, pcm_rx) = watch::channel(None);
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let on_pcm: PcmCallback = Arc::new(on_pcm);
-    let on_status: StatusCallback = Arc::new(on_status);
-    std::thread::Builder::new().name("walkie-moq".into()).spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-            Ok(r) => r,
-            Err(_) => { on_status(VoiceStatus::Error("Cannot start voice runtime".into())); return; }
-        };
-        runtime.block_on(async {
-            on_status(VoiceStatus::Connecting);
-            tokio::select! {
-                result = run(config.identity, url, pcm_rx, muted_rx, on_pcm, on_status.clone()) => {
-                    // Do not surface upstream errors, which can contain URLs/tokens.
-                    if result.is_err() { on_status(VoiceStatus::Error("Voice connection failed; check relay, access and network".into())); }
-                }
-                _ = stop_rx.changed() => {}
-            }
-            on_status(VoiceStatus::Disconnected);
-        });
-    })?;
-    Ok(VoiceHandle {
-        pcm: pcm_tx,
-        stop: stop_tx,
-        muted: muted_tx,
-        activity: Arc::new(Mutex::new(None)),
-    })
-}
-
-fn authenticated_url(config: &VoiceConfig) -> Result<url::Url> {
-    let mut url = url::Url::parse(&config.relay_url).context("invalid relay URL")?;
-    ensure!(
-        url.scheme() == "https" && url.host_str().is_some(),
-        "relay requires HTTPS with verified TLS"
-    );
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "relay URL must not contain credentials, query or fragment"
-    );
-    ensure!(!config.token.is_empty(), "private relay token required");
-    ensure!(
-        !config.identity.is_empty()
-            && config.identity.len() <= 128
-            && config
-                .identity
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "invalid voice identity"
-    );
-    url.query_pairs_mut().append_pair("jwt", &config.token);
-    Ok(url)
-}
-
-async fn run(
-    identity: String,
-    url: url::Url,
-    mut pcm: watch::Receiver<Option<bytes::Bytes>>,
-    mut muted: watch::Receiver<bool>,
-    on_pcm: PcmCallback,
-    status: StatusCallback,
-) -> Result<()> {
-    let outgoing = moq_net::Origin::random().produce();
-    let incoming = moq_net::Origin::random().produce();
-    let mut announced = incoming.consume();
-    let mut broadcast = outgoing
-        .create_broadcast(identity.as_str())
-        .context("duplicate identity")?;
-    let mut track = broadcast.create_track(moq_net::Track::new(TRACK))?;
-    let mut presence = broadcast.create_track(moq_net::Track::new(PRESENCE_TRACK))?;
-    presence.write_frame(bytes::Bytes::from(vec![1, u8::from(*muted.borrow())]))?;
-    // Defaults verify system roots (bundled Mozilla roots on Android without JNI).
-    // Never enable http:// fingerprint-fetch or disable_verify.
-    let client = moq_native::ClientConfig::default()
-        .init()?
-        .with_publish(outgoing.consume())
-        .with_consume(incoming);
-    let session = tokio::time::timeout(Duration::from_secs(15), client.connect(url)).await??;
-    status(VoiceStatus::Connected);
-    let mut peers = HashMap::<String, tokio::task::AbortHandle>::new();
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            result = session.closed() => { result?; break; }
-            result = muted.changed() => {
-                if result.is_err() { break; }
-                let value = *muted.borrow_and_update();
-                presence.write_frame(bytes::Bytes::from(vec![1, u8::from(value)]))?;
-            }
-            result = pcm.changed() => {
-                if result.is_err() { break; }
-                let samples = pcm.borrow_and_update().clone();
-                if let Some(samples) = samples { track.write_frame(samples)?; }
-            }
-            item = announced.announced() => {
-                let Some((path, remote)) = item else { break; };
-                let name = path.to_string();
-                if name == identity { continue; }
-                if let Some(previous) = peers.remove(&name) { previous.abort(); status(VoiceStatus::PeerLeft(name.clone())); }
-                if let Some(remote) = remote {
-                    if peers.len() >= MAX_PEERS { continue; }
-                    status(VoiceStatus::PeerJoined(name.clone()));
-                    let receiver = remote.subscribe_track(&moq_net::Track::new(TRACK))?;
-                    let callback = on_pcm.clone();
-                    let peer = name.clone();
-                    let metadata = remote.subscribe_track(&moq_net::Track::new(PRESENCE_TRACK))?;
-                    let peer_status = status.clone();
-                    let task = tasks.spawn(async move {
-                        tokio::join!(receive(peer.clone(), receiver, callback), receive_presence(peer, metadata, peer_status))
-                    });
-                    peers.insert(name.clone(), task);
-
-                }
-            }
-            _ = tasks.join_next(), if !tasks.is_empty() => {}
-        }
-    }
-    Ok(())
-}
-
 /// Simple RMS activity gate (~-40 dBFS), not speech recognition. No audio is stored.
 pub fn is_speech(samples: &[i16]) -> bool {
     !samples.is_empty()
@@ -267,7 +128,7 @@ fn decode(wire: &[u8]) -> Option<Vec<i16>> {
 
 /// Compare transit delay within one peer's clock domain, not two devices' wall
 /// clocks. Android/emulator clocks can legitimately differ by a second or more.
-/// A short initial drain excludes the relay's burst of cached groups on join.
+/// A short initial drain excludes buffered groups on join.
 #[derive(Default)]
 struct PeerClock {
     minimum_age: Option<i128>,
@@ -319,23 +180,6 @@ mod tests {
         assert!(!is_speech(&[50; 320]));
         assert!(is_speech(&[1000; 320]));
         assert!(is_speech(&[i16::MIN; 320]));
-    }
-    #[test]
-    fn rejects_insecure_or_ambiguous_urls() {
-        for url in [
-            "http://localhost:4443/room",
-            "https://x/room?jwt=oops",
-            "https://user:pass@x/room",
-        ] {
-            assert!(
-                authenticated_url(&VoiceConfig {
-                    relay_url: url.into(),
-                    token: "secret".into(),
-                    identity: "alice".into()
-                })
-                .is_err()
-            );
-        }
     }
     #[test]
     fn pcm_roundtrip_and_malformed_drop() {

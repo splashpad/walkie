@@ -1,6 +1,3 @@
-import base64
-import hashlib
-import hmac
 import json
 import time
 import os
@@ -112,32 +109,10 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(messages[-1]['body'], '104')
         self.assertEqual(self.request('/api/messages', ['not', 'object'], ADMIN)[0], 400)
 
-    def test_voice_grants_scoped_signed_and_revocation(self):
+    def test_relay_grant_endpoint_removed(self):
         joined = self.join()
-        self.assertEqual(self.request('/api/voice/join', {'channel_id': 'voice'}, joined['token'])[0], 503)
-        secret = b'moq-test-key-32-bytes-minimum-long'
-        key = {'kty': 'oct', 'alg': 'HS256', 'kid': 'walkie', 'k': base64.urlsafe_b64encode(secret).rstrip(b'=').decode()}
-        self.stop()
-        self.store = Store(self.path, ADMIN, INVITE, 'https://relay.example/family/voice', key)
-        self.server = make_server(self.store, port=0)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.url = 'http://127.0.0.1:%d' % self.server.server_port
-        code, grant = self.request('/api/voice/join', {'channel_id': 'voice'}, joined['token'])
-        self.assertEqual(code, 200)
-        header, payload, signature = grant['token'].split('.')
-        decode = lambda value: base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
-        self.assertEqual(json.loads(decode(header)), {'alg': 'HS256', 'typ': 'JWT', 'kid': 'walkie'})
-        claims = json.loads(decode(payload))
-        self.assertEqual(claims['root'], 'family/voice')
-        self.assertEqual(claims['put'], [grant['identity']])
-        self.assertEqual(claims['get'], [''])
-        self.assertEqual(claims['exp'] - claims['iat'], 300)
-        self.assertLessEqual(abs(claims['iat'] - int(time.time())), 2)
-        self.assertTrue(hmac.compare_digest(decode(signature), hmac.new(secret, (header + '.' + payload).encode(), hashlib.sha256).digest()))
-        self.assertEqual(self.request('/api/voice/join', {'channel_id': 'other'}, joined['token'])[0], 400)
-        self.request('/api/admin/revoke', {'member_id': joined['member']['id']}, ADMIN)
-        self.assertEqual(self.request('/api/voice/join', {'channel_id': 'voice'}, joined['token'])[0], 401)
+        self.assertEqual(self.request('/api/voice/join', {'channel_id': 'voice'}, joined['token'])[0], 404)
+        self.assertTrue(self.request('/api/admin/state', token=ADMIN)[1]['voice_configured'])
 
     def test_weak_credentials_rejected(self):
         with self.assertRaises(ValueError):

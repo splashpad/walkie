@@ -1,0 +1,28 @@
+name: Peer voice
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  peer-transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Test actual direct QUIC peers (no external relays)
+        run: cargo test --locked -p walkie-voice
+      - name: Build synthetic peer probe
+        run: cargo build --locked -p walkie-voice --examples
+      - name: Prove two separate processes exchange media directly
+        run: python3 scripts/test-p2p-probe.py
+      - name: Prove authenticated three-client room without a media relay
+        run: python3 scripts/test-p2p-room.py
