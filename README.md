@@ -75,7 +75,7 @@ The **server is authoritative**. Channels are persisted in SQLite and returned b
 - Connected apps pick up changes on their next state refresh. If the selected room is
   archived, the app switches to an available channel; an empty server shows a waiting screen.
 - Switching channels stops any active voice capture. Each voice channel gets its own
-  scoped MoQ namespace. Archived channels cannot accept new messages or peer registrations.
+  isolated peer roster. Archived channels cannot accept new messages or peer registrations.
 - All approved members currently share all active channels. Per-channel permissions are
   not implemented.
 
@@ -118,7 +118,7 @@ Enter your HTTPS server, a nickname, and a single-use invite. The server owner c
 New parent-generated invitations use four familiar words. Spaces, hyphens and
 capitalization are interchangeable; phrases are single-use and expire after 48 hours.
 Existing random codes remain valid under their original rules. Enrollment is rate-limited.
-The random `WALKIE_INVITE` above is the legacy bootstrap invite; parent-generated codes
+The random `WALKIE_INVITE` above is the bootstrap invite; parent-generated codes
 use the phrase format automatically, without requiring an APK update.
 
 Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against a compromised identity-discovery server.
