@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Run two real peer processes on loopback with all iroh relays disabled."""
+import os
+import sys
 import pathlib
 import subprocess
 import tempfile
 
-binary = pathlib.Path(__file__).resolve().parents[1] / 'target/debug/examples/p2p_probe'
+root = pathlib.Path(__file__).resolve().parents[1]
+binary = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(os.environ.get('CARGO_TARGET_DIR', str(root / 'target'))) / 'debug/examples/p2p_probe'
 with tempfile.TemporaryDirectory(prefix='walkie-p2p-') as directory:
     root = pathlib.Path(directory)
     processes = []

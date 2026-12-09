@@ -17,7 +17,7 @@ from walkie_server import Store, make_server  # noqa: E402
 
 
 def main():
-    probe = ROOT / 'target/debug/examples/p2p_room_probe'
+    probe = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ.get('CARGO_TARGET_DIR', str(ROOT / 'target'))) / 'debug/examples/p2p_room_probe'
     if not probe.is_file():
         raise RuntimeError('Build p2p_room_probe before running this script')
     with tempfile.TemporaryDirectory(prefix='walkie-p2p-room-') as temporary:
