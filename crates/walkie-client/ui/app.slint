@@ -1,6 +1,7 @@
 import { Palette } from "std-widgets.slint";
 
 export struct ChatMessage {
+    id: string,
     author: string,
     initials: string,
     body: string,
@@ -26,6 +27,41 @@ export struct MemberRow {
     initials: string,
     is-admin: bool,
     is-self: bool,
+}
+export struct AdminChannelRow {
+    id: string,
+    name: string,
+    kind: string,
+    position: int,
+    archived: bool,
+}
+export struct AdminChannelFilter {
+    id: string,
+    label: string,
+}
+export struct AdminMemberRow {
+    id: string,
+    name: string,
+    initials: string,
+    role-label: string,
+    is-admin: bool,
+    revoked: bool,
+    can-revoke: bool,
+}
+export struct AdminInviteRow {
+    id: string,
+    title: string,
+    status-label: string,
+    status-code: string,
+    detail: string,
+    can-revoke: bool,
+}
+export struct AdminMessageRow {
+    id: string,
+    author: string,
+    channel-label: string,
+    body: string,
+    time: string,
 }
 
 component VectorIcon inherits Path {
@@ -78,6 +114,30 @@ component HangupIcon inherits VectorIcon {
     width: 18px;
     height: 18px;
     commands: "M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08c-.18-.17-.29-.42-.29-.7 0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.68-1.36-2.66-1.85-.33-.16-.56-.5-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z";
+}
+
+component ShieldIcon inherits VectorIcon {
+    width: 14px;
+    height: 14px;
+    commands: "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z";
+}
+
+component TrashIcon inherits VectorIcon {
+    width: 15px;
+    height: 15px;
+    commands: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
+}
+
+component CopyIcon inherits VectorIcon {
+    width: 15px;
+    height: 15px;
+    commands: "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
+}
+
+component RefreshIcon inherits VectorIcon {
+    width: 15px;
+    height: 15px;
+    commands: "M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
 }
 
 component SpeakingBars inherits HorizontalLayout {
@@ -340,8 +400,10 @@ export component AppWindow inherits Window {
 
     in-out property <bool> connected: false;
     in-out property <bool> busy: false;
+    in-out property <bool> parent-mode: false;
     in-out property <string> server-url: "";
     in-out property <string> invite;
+    in-out property <string> parent-token;
     in-out property <string> display-name;
     in-out property <string> status: "";
     in-out property <string> channel: "general";
@@ -354,7 +416,35 @@ export component AppWindow inherits Window {
     in-out property <string> self-name;
     in-out property <bool> is-parent;
     in-out property <bool> settings: false;
+    in-out property <bool> admin-open: false;
+    in-out property <int> admin-tab: 0;
+    in-out property <bool> admin-busy: false;
+    in-out property <string> admin-status: "";
+    in-out property <bool> admin-status-error: false;
     in-out property <string> new-invite;
+    in-out property <string> new-invite-expiry;
+    in-out property <string> new-channel-name;
+    in-out property <string> new-channel-kind: "text";
+    in-out property <string> editing-channel-id;
+    in-out property <string> editing-channel-name;
+    in-out property <string> editing-channel-position;
+    in-out property <string> editing-channel-kind;
+    in-out property <[AdminChannelRow]> admin-active-channels;
+    in-out property <[AdminChannelRow]> admin-archived-channels;
+    in-out property <[AdminChannelFilter]> admin-channel-filters;
+    in-out property <[AdminMemberRow]> admin-approved-members;
+    in-out property <[AdminMemberRow]> admin-revoked-members;
+    in-out property <[AdminInviteRow]> admin-invites;
+    in-out property <[AdminMessageRow]> admin-messages;
+    in-out property <string> admin-message-channel: "";
+    in-out property <int> admin-active-channel-count: 0;
+    in-out property <int> admin-approved-member-count: 0;
+    in-out property <int> admin-available-invite-count: 0;
+    in-out property <string> confirm-kind: "";
+    in-out property <string> confirm-target-id: "";
+    in-out property <string> confirm-title: "";
+    in-out property <string> confirm-body: "";
+    in-out property <string> confirm-action-label: "";
     in-out property <[MemberRow]> members;
     in-out property <[ChatMessage]> messages;
     in-out property <[VoiceParticipant]> participants;
@@ -363,13 +453,24 @@ export component AppWindow inherits Window {
     in-out property <string> voice-status: "Microphone starts muted.";
 
     callback join(string, string, string);
+    callback parent-sign-in(string, string);
     callback send(string);
     callback restore-pending;
     callback discard-pending;
     callback select-channel(string);
     callback sign-out;
+    callback open-admin;
+    callback refresh-admin;
     callback make-invite;
+    callback copy-invite(string);
+    callback revoke-invite(string);
+    callback create-channel(string, string);
+    callback update-channel(string, string, string);
+    callback set-channel-archived(string, bool);
+    callback step-channel-position(int);
     callback revoke(string);
+    callback delete-message(string);
+    callback select-admin-message-channel(string);
     callback toggle-voice;
     callback toggle-mic;
 
@@ -453,7 +554,50 @@ export component AppWindow inherits Window {
 
                 Rectangle { horizontal-stretch: 1; }
 
-                if root.connected && root.members-label != "": VerticalLayout {
+                if root.connected && root.is-parent: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 12px;
+                        background: root.admin-open
+                            ? (admin-ta.pressed ? #b6e065 : #c8f277)
+                            : (admin-ta.pressed ? #254038 : #1d3432);
+                        border-width: root.admin-open ? 0px : 1px;
+                        border-color: #3d6352;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 11px;
+                            spacing: 6px;
+                            alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                ShieldIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    tint: root.admin-open ? #142128 : #c8f277;
+                                }
+                            }
+                            Text {
+                                text: root.admin-open ? "Admin" : "Parent";
+                                color: root.admin-open ? #142128 : #c8f277;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                        admin-ta := TouchArea {
+                            clicked => {
+                                if root.admin-open {
+                                    root.admin-open = false;
+                                } else {
+                                    root.open-admin();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.connected && !root.is-parent && root.members-label != "": VerticalLayout {
                     alignment: center;
                     Rectangle {
                         height: 36px;
@@ -485,6 +629,38 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if root.connected && root.is-parent && !root.admin-open && root.members.length > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 12px;
+                        background: #1b2c34;
+                        border-width: 1px;
+                        border-color: #2b404b;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 10px;
+                            spacing: 5px;
+                            alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                PeopleIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    tint: #8bd6e2;
+                                }
+                            }
+                            Text {
+                                text: root.members.length;
+                                color: #dce5e8;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
                 if root.connected: VerticalLayout {
                     alignment: center;
                     Rectangle {
@@ -503,7 +679,14 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                         settings-ta := TouchArea {
-                            clicked => { root.settings = !root.settings; }
+                            clicked => {
+                                if root.settings {
+                                    root.settings = false;
+                                } else {
+                                    root.admin-open = false;
+                                    root.settings = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -526,16 +709,86 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 6px;
                         Text {
-                            text: "Join a server";
+                            text: root.parent-mode ? "Parent sign-in" : "Join a server";
                             color: #f4f6ee;
                             font-size: 32px;
                             font-weight: 800;
                         }
                         Text {
-                            text: "Enter your family server and four-word invite.";
+                            text: root.parent-mode
+                                ? "Sign in with your family server and parent admin token."
+                                : "Enter your family server and four-word invite.";
                             color: #8fa5ae;
                             font-size: 14px;
                             wrap: word-wrap;
+                        }
+                    }
+
+                    // Member vs. Parent mode toggle
+                    Rectangle {
+                        height: 46px;
+                        border-radius: 13px;
+                        background: #182830;
+                        border-width: 1px;
+                        border-color: #2b404b;
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 6px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 10px;
+                                background: !root.parent-mode
+                                    ? #c8f277
+                                    : (member-mode-ta.pressed ? #22353f : transparent);
+                                Text {
+                                    text: "Member";
+                                    color: !root.parent-mode ? #142128 : #c7d5da;
+                                    font-size: 14px;
+                                    font-weight: !root.parent-mode ? 700 : 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                member-mode-ta := TouchArea {
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        root.parent-mode = false;
+                                        root.status = "";
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 10px;
+                                background: root.parent-mode
+                                    ? #c8f277
+                                    : (parent-mode-ta.pressed ? #22353f : transparent);
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: center;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ShieldIcon {
+                                            width: 14px;
+                                            height: 14px;
+                                            tint: root.parent-mode ? #142128 : #8bd6e2;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Parent";
+                                        color: root.parent-mode ? #142128 : #c7d5da;
+                                        font-size: 14px;
+                                        font-weight: root.parent-mode ? 700 : 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                parent-mode-ta := TouchArea {
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        root.parent-mode = true;
+                                        root.status = "";
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -556,7 +809,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    VerticalLayout {
+                    if !root.parent-mode: VerticalLayout {
                         spacing: 7px;
                         Text {
                             text: "YOUR NAME";
@@ -573,7 +826,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    VerticalLayout {
+                    if !root.parent-mode: VerticalLayout {
                         spacing: 7px;
                         Text {
                             text: "INVITE PHRASE";
@@ -603,16 +856,52 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.parent-mode: VerticalLayout {
+                        spacing: 7px;
+                        Text {
+                            text: "PARENT TOKEN";
+                            color: #c8f277;
+                            font-size: 11px;
+                            font-weight: 700;
+                            letter-spacing: 0.8px;
+                        }
+                        Entry {
+                            height: 50px;
+                            text <=> root.parent-token;
+                            hint: "WALKIE_ADMIN_TOKEN";
+                            revealable: true;
+                            hidden: true;
+                            enabled: !root.busy;
+                            accepted => {
+                                if !root.busy {
+                                    root.parent-sign-in(root.server-url, root.parent-token);
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Uses your server's WALKIE_ADMIN_TOKEN (stored privately on this device).";
+                            color: #7d949e;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
                     Pill {
                         height: 52px;
                         radius: 13px;
                         text-size: 15px;
-                        label: root.busy ? "Connecting…" : "Join clubhouse";
+                        label: root.busy
+                            ? "Connecting…"
+                            : (root.parent-mode ? "Sign in as parent" : "Join clubhouse");
                         active: true;
                         enabled: !root.busy;
                         clicked => {
                             if !root.busy {
-                                root.join(root.server-url, root.display-name, root.invite);
+                                if root.parent-mode {
+                                    root.parent-sign-in(root.server-url, root.parent-token);
+                                } else {
+                                    root.join(root.server-url, root.display-name, root.invite);
+                                }
                             }
                         }
                     }
@@ -637,7 +926,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Settings & Parent Controls
+            // Settings
             if root.connected && root.settings: Flickable {
                 min-height: 0px;
                 vertical-stretch: 1;
@@ -664,7 +953,7 @@ export component AppWindow inherits Window {
                         border-color: #283c46;
                         VerticalLayout {
                             padding: 14px;
-                            spacing: 4px;
+                            spacing: 6px;
                             Text {
                                 text: "SIGNED IN AS";
                                 color: #8bd6e2;
@@ -672,11 +961,36 @@ export component AppWindow inherits Window {
                                 font-weight: 700;
                                 letter-spacing: 0.8px;
                             }
-                            Text {
-                                text: root.self-name;
-                                color: #f4f6ee;
-                                font-size: 17px;
-                                font-weight: 700;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: root.self-name;
+                                    color: #f4f6ee;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                if root.is-parent: Rectangle {
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: #233b35;
+                                    border-width: 1px;
+                                    border-color: #3d6352;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        alignment: center;
+                                        Text {
+                                            text: "PARENT";
+                                            color: #c8f277;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
                             }
                             Text {
                                 text: root.server-url;
@@ -687,66 +1001,843 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.is-parent: VerticalLayout {
-                        spacing: 12px;
-
-                        Text {
-                            text: "PARENT CONTROLS";
-                            color: #c8f277;
-                            font-size: 11px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
-                        }
-
-                        Pill {
-                            height: 46px;
-                            label: "Create invite";
-                            active: true;
-                            clicked => { root.make-invite(); }
-                        }
-
-                        if root.new-invite != "": Rectangle {
-                            border-radius: 12px;
-                            background: #1b2c34;
-                            border-width: 1px;
-                            border-color: #c8f277;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
+                    if root.is-parent: Rectangle {
+                        border-radius: 14px;
+                        background: #192b33;
+                        border-width: 1px;
+                        border-color: #36574c;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    ShieldIcon {
+                                        width: 16px;
+                                        height: 16px;
+                                        tint: #c8f277;
+                                    }
+                                }
                                 Text {
-                                    text: "NEW INVITE PHRASE";
+                                    text: "PARENT ADMIN";
                                     color: #c8f277;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     font-weight: 700;
                                     letter-spacing: 0.8px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: "Create invites, manage text & voice channels, remove access, and moderate messages.";
+                                color: #a3b5bc;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            Pill {
+                                height: 46px;
+                                label: "Open Parent Admin";
+                                active: true;
+                                clicked => { root.open-admin(); }
+                            }
+                        }
+                    }
+
+                    if root.status != "": Text {
+                        text: root.status;
+                        color: #a3b5bc;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                    }
+
+                    Rectangle { vertical-stretch: 1; min-height: 12px; }
+
+                    Rectangle {
+                        height: 1px;
+                        background: #22353f;
+                    }
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Voice requires the app to stay open.";
+                            color: #8ba0aa;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        DangerPill {
+                            height: 48px;
+                            radius: 12px;
+                            text-size: 15px;
+                            label: "Sign out";
+                            clicked => { root.sign-out(); }
+                        }
+                    }
+                }
+            }
+
+            // Role-gated Parent Admin Surface
+            if root.connected && root.is-parent && root.admin-open && !root.settings: VerticalLayout {
+                min-height: 0px;
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                // Title & Refresh
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: stretch;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Parent Admin";
+                            color: #f4f6ee;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.admin-active-channel-count + " channels · "
+                                + root.admin-approved-member-count + " people · "
+                                + root.admin-available-invite-count + " open invites";
+                            color: #8fa5ae;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 36px;
+                            border-radius: 10px;
+                            background: refresh-ta.pressed ? #22353f : #1b2c34;
+                            border-width: 1px;
+                            border-color: #314853;
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 12px;
+                                spacing: 6px;
+                                alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    RefreshIcon {
+                                        width: 14px;
+                                        height: 14px;
+                                        tint: root.admin-busy ? #69808a : #8bd6e2;
+                                    }
                                 }
                                 Text {
-                                    text: root.new-invite;
-                                    color: #f4f6ee;
-                                    font-size: 17px;
-                                    font-weight: 700;
-                                    wrap: word-wrap;
+                                    text: root.admin-busy ? "Syncing" : "Refresh";
+                                    color: root.admin-busy ? #69808a : #dce5e8;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
                                 }
-                                Text {
-                                    text: "One use only. Share privately with someone you know.";
-                                    color: #8fa5ae;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
+                            }
+                            refresh-ta := TouchArea {
+                                enabled: !root.admin-busy;
+                                clicked => { root.refresh-admin(); }
+                            }
+                        }
+                    }
+                }
+
+                // Admin feedback notice (tap to dismiss)
+                if root.admin-status != "": Rectangle {
+                    border-radius: 10px;
+                    background: root.admin-status-error ? #40272e : #1b312f;
+                    border-width: 1px;
+                    border-color: root.admin-status-error ? #7c4752 : #3d6352;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.admin-status;
+                            color: root.admin-status-error ? #ffd3d8 : #d6f5b0;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "×";
+                            color: root.admin-status-error ? #ffd3d8 : #8fa5ae;
+                            font-size: 16px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        clicked => {
+                            root.admin-status = "";
+                            root.admin-status-error = false;
+                        }
+                    }
+                }
+
+                // 4-Tab Bar (Invites / Channels / People / Messages)
+                Flickable {
+                    height: 40px;
+                    content-height: self.height;
+                    content-width: max(self.width, admin-tab-row.preferred-width);
+                    admin-tab-row := HorizontalLayout {
+                        width: max(parent.width, self.preferred-width);
+                        height: parent.height;
+                        spacing: 8px;
+                        alignment: start;
+
+                        Pill {
+                            height: 38px;
+                            radius: 11px;
+                            text-size: 13px;
+                            label: "Invites";
+                            active: root.admin-tab == 0;
+                            clicked => { root.admin-tab = 0; }
+                        }
+                        Pill {
+                            height: 38px;
+                            radius: 11px;
+                            text-size: 13px;
+                            label: "Channels";
+                            active: root.admin-tab == 1;
+                            clicked => { root.admin-tab = 1; }
+                        }
+                        Pill {
+                            height: 38px;
+                            radius: 11px;
+                            text-size: 13px;
+                            label: "People";
+                            active: root.admin-tab == 2;
+                            clicked => { root.admin-tab = 2; }
+                        }
+                        Pill {
+                            height: 38px;
+                            radius: 11px;
+                            text-size: 13px;
+                            label: "Messages";
+                            active: root.admin-tab == 3;
+                            clicked => { root.admin-tab = 3; }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: #22353f;
+                }
+
+                // Scrollable Admin Tab Body (keyboard-safe)
+                Flickable {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: max(self.height, admin-body.preferred-height);
+
+                    admin-body := VerticalLayout {
+                        width: parent.width;
+                        spacing: 14px;
+                        padding-bottom: 12px;
+                        alignment: start;
+
+                        // TAB 0: INVITATIONS
+                        if root.admin-tab == 0: VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 14px;
+                                background: #182830;
+                                border-width: 1px;
+                                border-color: #283c46;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "INVITE SOMEONE NEW";
+                                        color: #8bd6e2;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                    }
+                                    Text {
+                                        text: "Mint a single-use 4-word phrase. Expires after 48 hours.";
+                                        color: #9bb1ba;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                    Pill {
+                                        height: 48px;
+                                        label: root.admin-busy ? "Creating…" : "Create 4-word invite";
+                                        active: true;
+                                        enabled: !root.admin-busy;
+                                        clicked => { root.make-invite(); }
+                                    }
+                                }
+                            }
+
+                            if root.new-invite != "": Rectangle {
+                                border-radius: 14px;
+                                background: #1b2f35;
+                                border-width: 1.5px;
+                                border-color: #c8f277;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "NEW INVITE PHRASE";
+                                        color: #c8f277;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                    }
+                                    Rectangle {
+                                        border-radius: 10px;
+                                        background: #142128;
+                                        border-width: 1px;
+                                        border-color: #314853;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            invite-phrase-input := TextInput {
+                                                text: root.new-invite;
+                                                color: #f4f6ee;
+                                                font-size: 18px;
+                                                font-weight: 700;
+                                                read-only: true;
+                                                single-line: false;
+                                                wrap: word-wrap;
+                                                selection-background-color: #36574c;
+                                                selection-foreground-color: #f4f6ee;
+                                            }
+                                        }
+                                    }
+                                    if root.new-invite-expiry != "": Text {
+                                        text: root.new-invite-expiry + " · Single use";
+                                        color: #8bd6e2;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 44px;
+                                            border-radius: 11px;
+                                            background: copy-inv-ta.pressed ? #b6e065 : #c8f277;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: center;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    CopyIcon {
+                                                        width: 15px;
+                                                        height: 15px;
+                                                        tint: #142128;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Copy phrase";
+                                                    color: #142128;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            copy-inv-ta := TouchArea {
+                                                clicked => {
+                                                    invite-phrase-input.select-all();
+                                                    invite-phrase-input.copy();
+                                                    root.copy-invite(root.new-invite);
+                                                }
+                                            }
+                                        }
+                                        Pill {
+                                            height: 44px;
+                                            radius: 11px;
+                                            text-size: 14px;
+                                            label: "Dismiss";
+                                            clicked => {
+                                                root.new-invite = "";
+                                                root.new-invite-expiry = "";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "RECENT INVITATIONS (" + root.admin-invites.length + ")";
+                                color: #8fa5ae;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                            }
+
+                            if root.admin-invites.length == 0: Text {
+                                text: "No invitations yet.";
+                                color: #7e96a0;
+                                font-size: 13px;
+                            }
+
+                            for inv in root.admin-invites: Rectangle {
+                                border-radius: 12px;
+                                background: #182830;
+                                border-width: 1px;
+                                border-color: inv.can-revoke ? #2f4b57 : #243640;
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+                                    alignment: stretch;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text {
+                                                text: inv.title;
+                                                color: #f4f6ee;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle {
+                                                height: 20px;
+                                                border-radius: 10px;
+                                                background: inv.status-code == "available"
+                                                    ? #233b35
+                                                    : (inv.status-code == "revoked" ? #40272e : #1f323b);
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: inv.status-label;
+                                                        color: inv.status-code == "available"
+                                                            ? #c8f277
+                                                            : (inv.status-code == "used"
+                                                                ? #8bd6e2
+                                                                : (inv.status-code == "revoked" ? #ffd3d8 : #8fa5ae));
+                                                        font-size: 11px;
+                                                        font-weight: 700;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: inv.detail;
+                                            color: #8fa5ae;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if inv.can-revoke: VerticalLayout {
+                                        alignment: center;
+                                        DangerPill {
+                                            height: 36px;
+                                            radius: 10px;
+                                            text-size: 13px;
+                                            label: "Revoke";
+                                            enabled: !root.admin-busy;
+                                            clicked => { root.revoke-invite(inv.id); }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        Text {
-                            text: "MEMBERS";
-                            color: #8fa5ae;
-                            font-size: 11px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
+                        // TAB 1: CHANNELS
+                        if root.admin-tab == 1: VerticalLayout {
+                            spacing: 12px;
+
+                            // Inline Edit Channel Card
+                            if root.editing-channel-id != "": Rectangle {
+                                border-radius: 14px;
+                                background: #1b2f35;
+                                border-width: 1.5px;
+                                border-color: #c8f277;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: "EDIT CHANNEL";
+                                            color: #c8f277;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.8px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.editing-channel-kind == "voice" ? "· VOICE" : "· # TEXT";
+                                            color: #8bd6e2;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        Text {
+                                            text: "NAME";
+                                            color: #8fa5ae;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                        }
+                                        Entry {
+                                            height: 46px;
+                                            text <=> root.editing-channel-name;
+                                            hint: "Channel name";
+                                            enabled: !root.admin-busy;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 5px;
+                                        Text {
+                                            text: "ORDER (0–10000)";
+                                            color: #8fa5ae;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.6px;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Pill {
+                                                width: 46px;
+                                                height: 46px;
+                                                radius: 11px;
+                                                text-size: 18px;
+                                                label: "−";
+                                                enabled: !root.admin-busy;
+                                                clicked => { root.step-channel-position(-1); }
+                                            }
+                                            Entry {
+                                                height: 46px;
+                                                text <=> root.editing-channel-position;
+                                                hint: "0";
+                                                input-type: InputType.number;
+                                                enabled: !root.admin-busy;
+                                            }
+                                            Pill {
+                                                width: 46px;
+                                                height: 46px;
+                                                radius: 11px;
+                                                text-size: 18px;
+                                                label: "+";
+                                                enabled: !root.admin-busy;
+                                                clicked => { root.step-channel-position(1); }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Pill {
+                                            horizontal-stretch: 1;
+                                            height: 44px;
+                                            radius: 11px;
+                                            label: root.admin-busy ? "Saving…" : "Save changes";
+                                            active: true;
+                                            enabled: !root.admin-busy && root.editing-channel-name != "";
+                                            clicked => {
+                                                root.update-channel(
+                                                    root.editing-channel-id,
+                                                    root.editing-channel-name,
+                                                    root.editing-channel-position
+                                                );
+                                            }
+                                        }
+                                        Pill {
+                                            height: 44px;
+                                            radius: 11px;
+                                            label: "Cancel";
+                                            enabled: !root.admin-busy;
+                                            clicked => {
+                                                root.editing-channel-id = "";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Create Channel Card
+                            Rectangle {
+                                border-radius: 14px;
+                                background: #182830;
+                                border-width: 1px;
+                                border-color: #283c46;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "NEW CHANNEL";
+                                        color: #8bd6e2;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                    }
+                                    Entry {
+                                        height: 46px;
+                                        text <=> root.new-channel-name;
+                                        hint: "Channel name (e.g. Homework)";
+                                        enabled: !root.admin-busy;
+                                        accepted => {
+                                            if !root.admin-busy && root.new-channel-name != "" {
+                                                root.create-channel(root.new-channel-name, root.new-channel-kind);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Pill {
+                                            horizontal-stretch: 1;
+                                            height: 40px;
+                                            radius: 10px;
+                                            text-size: 13px;
+                                            label: "# Text";
+                                            active: root.new-channel-kind == "text";
+                                            enabled: !root.admin-busy;
+                                            clicked => { root.new-channel-kind = "text"; }
+                                        }
+                                        Pill {
+                                            horizontal-stretch: 1;
+                                            height: 40px;
+                                            radius: 10px;
+                                            text-size: 13px;
+                                            label: "Voice";
+                                            active: root.new-channel-kind == "voice";
+                                            enabled: !root.admin-busy;
+                                            clicked => { root.new-channel-kind = "voice"; }
+                                        }
+                                    }
+                                    Pill {
+                                        height: 46px;
+                                        label: root.admin-busy ? "Creating…" : "Create channel";
+                                        active: root.new-channel-name != "" && !root.admin-busy;
+                                        enabled: root.new-channel-name != "" && !root.admin-busy;
+                                        clicked => {
+                                            root.create-channel(root.new-channel-name, root.new-channel-kind);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "ACTIVE CHANNELS (" + root.admin-active-channels.length + ")";
+                                color: #c8f277;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                            }
+
+                            if root.admin-active-channels.length == 0: Text {
+                                text: "No active channels.";
+                                color: #7e96a0;
+                                font-size: 13px;
+                            }
+
+                            for ch in root.admin-active-channels: Rectangle {
+                                border-radius: 12px;
+                                background: #182830;
+                                border-width: 1px;
+                                border-color: root.editing-channel-id == ch.id ? #c8f277 : #283c46;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: stretch;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 6px;
+                                                    background: ch.kind == "voice" ? #233b35 : #1f3540;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: ch.kind == "voice" ? "VOICE" : "# TEXT";
+                                                            color: ch.kind == "voice" ? #c8f277 : #8bd6e2;
+                                                            font-size: 10px;
+                                                            font-weight: 700;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Order " + ch.position;
+                                                    color: #7e96a0;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: ch.name;
+                                                color: #f4f6ee;
+                                                font-size: 16px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Pill {
+                                            horizontal-stretch: 1;
+                                            height: 38px;
+                                            radius: 10px;
+                                            text-size: 13px;
+                                            label: "Edit";
+                                            enabled: !root.admin-busy;
+                                            clicked => {
+                                                root.editing-channel-id = ch.id;
+                                                root.editing-channel-name = ch.name;
+                                                root.editing-channel-position = "" + ch.position;
+                                                root.editing-channel-kind = ch.kind;
+                                            }
+                                        }
+                                        DangerPill {
+                                            horizontal-stretch: 1;
+                                            height: 38px;
+                                            radius: 10px;
+                                            text-size: 13px;
+                                            label: "Archive";
+                                            enabled: !root.admin-busy;
+                                            clicked => {
+                                                root.confirm-kind = "archive-channel";
+                                                root.confirm-target-id = ch.id;
+                                                root.confirm-title = "Archive channel?";
+                                                root.confirm-body = "Archive \"" + ch.name + "\"? Members won't see it, and message history is kept.";
+                                                root.confirm-action-label = "Archive";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.admin-archived-channels.length > 0: VerticalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: stretch;
+                                    Text {
+                                        text: "ARCHIVED (" + root.admin-archived-channels.length + ")";
+                                        color: #8fa5ae;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 1px;
+                                            background: #273b45;
+                                        }
+                                    }
+                                }
+
+                                for ch in root.admin-archived-channels: Rectangle {
+                                    border-radius: 12px;
+                                    background: #16242b;
+                                    border-width: 1px;
+                                    border-color: root.editing-channel-id == ch.id ? #c8f277 : #243640;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Rectangle {
+                                                    height: 20px;
+                                                    border-radius: 6px;
+                                                    background: #21323a;
+                                                    HorizontalLayout {
+                                                        padding-left: 7px;
+                                                        padding-right: 7px;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: ch.kind == "voice" ? "ARCHIVED · VOICE" : "ARCHIVED · TEXT";
+                                                            color: #8fa5ae;
+                                                            font-size: 10px;
+                                                            font-weight: 700;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Order " + ch.position;
+                                                    color: #708892;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: ch.name;
+                                                color: #b5c6cd;
+                                                font-size: 15px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Pill {
+                                                horizontal-stretch: 1;
+                                                height: 38px;
+                                                radius: 10px;
+                                                text-size: 13px;
+                                                label: "Edit";
+                                                enabled: !root.admin-busy;
+                                                clicked => {
+                                                    root.editing-channel-id = ch.id;
+                                                    root.editing-channel-name = ch.name;
+                                                    root.editing-channel-position = "" + ch.position;
+                                                    root.editing-channel-kind = ch.kind;
+                                                }
+                                            }
+                                            Pill {
+                                                horizontal-stretch: 1;
+                                                height: 38px;
+                                                radius: 10px;
+                                                text-size: 13px;
+                                                label: "Restore";
+                                                active: true;
+                                                enabled: !root.admin-busy;
+                                                clicked => { root.set-channel-archived(ch.id, false); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        VerticalLayout {
-                            spacing: 8px;
-                            for member in root.members: Rectangle {
+                        // TAB 2: PEOPLE
+                        if root.admin-tab == 2: VerticalLayout {
+                            spacing: 12px;
+
+                            Text {
+                                text: "APPROVED PEOPLE (" + root.admin-approved-members.length + ")";
+                                color: #c8f277;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                            }
+
+                            for member in root.admin-approved-members: Rectangle {
                                 border-radius: 12px;
                                 background: #182830;
                                 border-width: 1px;
@@ -788,64 +1879,211 @@ export component AppWindow inherits Window {
                                             overflow: elide;
                                         }
                                         Text {
-                                            text: member.is-admin
-                                                ? (member.is-self ? "Admin · You" : "Admin")
-                                                : (member.is-self ? "Member · You" : "Member");
-                                            color: member.is-admin ? #c8f277 : (member.is-self ? #8bd6e2 : #8fa5ae);
+                                            text: member.role-label;
+                                            color: member.is-admin ? #c8f277 : #8bd6e2;
                                             font-size: 12px;
                                         }
                                     }
 
-                                    if !member.is-self: VerticalLayout {
+                                    if member.can-revoke: VerticalLayout {
                                         alignment: center;
                                         DangerPill {
-                                            height: 34px;
+                                            height: 36px;
                                             radius: 10px;
                                             text-size: 13px;
                                             label: "Remove";
-                                            clicked => { root.revoke(member.id); }
+                                            enabled: !root.admin-busy;
+                                            clicked => {
+                                                root.confirm-kind = "revoke-member";
+                                                root.confirm-target-id = member.id;
+                                                root.confirm-title = "Remove access?";
+                                                root.confirm-body = "Remove access for " + member.name + "? They will need a new invitation to rejoin.";
+                                                root.confirm-action-label = "Remove access";
+                                            }
+                                        }
+                                    }
+
+                                    if !member.can-revoke: VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 24px;
+                                            border-radius: 12px;
+                                            background: #233b35;
+                                            HorizontalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 9px;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Owner";
+                                                    color: #c8f277;
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.admin-revoked-members.length > 0: VerticalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: stretch;
+                                    Text {
+                                        text: "REVOKED (" + root.admin-revoked-members.length + ")";
+                                        color: #8fa5ae;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 1px;
+                                            background: #273b45;
+                                        }
+                                    }
+                                }
+
+                                for member in root.admin-revoked-members: Rectangle {
+                                    border-radius: 12px;
+                                    background: #16242b;
+                                    border-width: 1px;
+                                    border-color: #243640;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 12px;
+                                        alignment: stretch;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 36px;
+                                                height: 36px;
+                                                border-radius: 18px;
+                                                background: #22333b;
+                                                Text {
+                                                    text: member.initials;
+                                                    color: #7d949e;
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            alignment: center;
+                                            Text {
+                                                text: member.name;
+                                                color: #9bb1ba;
+                                                font-size: 15px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: member.role-label;
+                                                color: #d89ca4;
+                                                font-size: 12px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // TAB 3: MESSAGES
+                        if root.admin-tab == 3: VerticalLayout {
+                            spacing: 12px;
+
+                            if root.admin-channel-filters.length > 0: Flickable {
+                                height: 38px;
+                                content-height: self.height;
+                                content-width: max(self.width, msg-filter-row.preferred-width);
+                                msg-filter-row := HorizontalLayout {
+                                    width: max(parent.width, self.preferred-width);
+                                    height: parent.height;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for ch in root.admin-channel-filters: Pill {
+                                        height: 36px;
+                                        radius: 10px;
+                                        text-size: 12px;
+                                        label: ch.label;
+                                        active: root.admin-message-channel == ch.id;
+                                        clicked => { root.select-admin-message-channel(ch.id); }
+                                    }
+                                }
+                            }
+
+                            if root.admin-messages.length == 0: Text {
+                                text: "No messages here yet.";
+                                color: #7e96a0;
+                                font-size: 13px;
+                            }
+
+                            for msg in root.admin-messages: Rectangle {
+                                border-radius: 12px;
+                                background: #182830;
+                                border-width: 1px;
+                                border-color: #283c46;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: msg.author + " · " + msg.channel-label;
+                                            color: #8bd6e2;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: msg.time;
+                                            color: #7c979f;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    Text {
+                                        text: msg.body;
+                                        color: #edf2ed;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        DangerPill {
+                                            height: 34px;
+                                            radius: 9px;
+                                            text-size: 12px;
+                                            label: "Delete";
+                                            enabled: !root.admin-busy;
+                                            clicked => {
+                                                root.confirm-kind = "delete-message";
+                                                root.confirm-target-id = msg.id;
+                                                root.confirm-title = "Delete message?";
+                                                root.confirm-body = "Permanently remove this message from " + msg.author + "?";
+                                                root.confirm-action-label = "Delete";
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-
-                    if root.status != "": Text {
-                        text: root.status;
-                        color: #a3b5bc;
-                        wrap: word-wrap;
-                        font-size: 12px;
-                    }
-
-                    Rectangle { vertical-stretch: 1; min-height: 12px; }
-
-                    Rectangle {
-                        height: 1px;
-                        background: #22353f;
-                    }
-
-                    VerticalLayout {
-                        spacing: 12px;
-                        Text {
-                            text: "Voice requires the app to stay open.";
-                            color: #8ba0aa;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                        DangerPill {
-                            height: 48px;
-                            radius: 12px;
-                            text-size: 15px;
-                            label: "Sign out";
-                            clicked => { root.sign-out(); }
-                        }
-                    }
                 }
             }
 
             // Main Connected Surface (Channel Strip + Chat / Voice)
-            if root.connected && !root.settings: VerticalLayout {
+            if root.connected && !root.settings && !(root.is-parent && root.admin-open): VerticalLayout {
                 min-height: 0px;
                 vertical-stretch: 1;
                 spacing: 12px;
@@ -950,9 +2188,37 @@ export component AppWindow inherits Window {
 
                                 // Own message (right-aligned)
                                 if message.mine: HorizontalLayout {
+                                    spacing: 6px;
                                     alignment: end;
+
+                                    if root.is-parent: VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 30px;
+                                            height: 30px;
+                                            border-radius: 8px;
+                                            background: del-mine-ta.pressed ? #4c2e36 : transparent;
+                                            TrashIcon {
+                                                width: 15px;
+                                                height: 15px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                tint: del-mine-ta.pressed ? #ffd3d8 : #6f8993;
+                                            }
+                                            del-mine-ta := TouchArea {
+                                                clicked => {
+                                                    root.confirm-kind = "delete-message";
+                                                    root.confirm-target-id = message.id;
+                                                    root.confirm-title = "Delete message?";
+                                                    root.confirm-body = "Permanently remove this message?";
+                                                    root.confirm-action-label = "Delete";
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     Rectangle {
-                                        max-width: max(180px, root.inner-width - 52px);
+                                        max-width: max(180px, root.inner-width - (root.is-parent ? 88px : 52px));
                                         background: #233b35;
                                         border-width: 1px;
                                         border-color: #345549;
@@ -1014,7 +2280,7 @@ export component AppWindow inherits Window {
                                     }
 
                                     Rectangle {
-                                        max-width: max(180px, root.inner-width - 60px);
+                                        max-width: max(180px, root.inner-width - (root.is-parent ? 96px : 60px));
                                         background: #1c2f38;
                                         border-width: 1px;
                                         border-color: #2a404b;
@@ -1048,6 +2314,32 @@ export component AppWindow inherits Window {
                                                 color: #edf2ed;
                                                 font-size: 15px;
                                                 wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    if root.is-parent: VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 30px;
+                                            height: 30px;
+                                            border-radius: 8px;
+                                            background: del-other-ta.pressed ? #4c2e36 : transparent;
+                                            TrashIcon {
+                                                width: 15px;
+                                                height: 15px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                tint: del-other-ta.pressed ? #ffd3d8 : #6f8993;
+                                            }
+                                            del-other-ta := TouchArea {
+                                                clicked => {
+                                                    root.confirm-kind = "delete-message";
+                                                    root.confirm-target-id = message.id;
+                                                    root.confirm-title = "Delete message?";
+                                                    root.confirm-body = "Permanently remove this message from " + message.author + "?";
+                                                    root.confirm-action-label = "Delete";
+                                                }
                                             }
                                         }
                                     }
@@ -1496,6 +2788,87 @@ export component AppWindow inherits Window {
                             label: "Join voice";
                             active: true;
                             clicked => { root.toggle-voice(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirmation dialog overlay for destructive admin actions
+    if root.confirm-kind != "": Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #0a1115c8;
+
+        TouchArea {
+            clicked => {
+                root.confirm-kind = "";
+                root.confirm-target-id = "";
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            padding-left: 24px;
+            padding-right: 24px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: min(360px, root.width - 48px);
+                    border-radius: 16px;
+                    background: #182830;
+                    border-width: 1px;
+                    border-color: #354c57;
+
+                    // Absorb clicks inside the dialog card
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 14px;
+                        Text {
+                            text: root.confirm-title;
+                            color: #f4f6ee;
+                            font-size: 18px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.confirm-body;
+                            color: #a3b5bc;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Pill {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                radius: 11px;
+                                label: "Cancel";
+                                clicked => {
+                                    root.confirm-kind = "";
+                                    root.confirm-target-id = "";
+                                }
+                            }
+                            DangerPill {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                radius: 11px;
+                                label: root.confirm-action-label;
+                                clicked => {
+                                    if root.confirm-kind == "archive-channel" {
+                                        root.set-channel-archived(root.confirm-target-id, true);
+                                    } else if root.confirm-kind == "revoke-member" {
+                                        root.revoke(root.confirm-target-id);
+                                    } else if root.confirm-kind == "delete-message" {
+                                        root.delete-message(root.confirm-target-id);
+                                    }
+                                    root.confirm-kind = "";
+                                    root.confirm-target-id = "";
+                                }
+                            }
                         }
                     }
                 }

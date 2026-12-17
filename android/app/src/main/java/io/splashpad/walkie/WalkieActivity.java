@@ -2,10 +2,15 @@ package io.splashpad.walkie;
 
 import android.Manifest;
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.pm.PackageManager;
 import android.media.*;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import java.util.*;
 
 /** Android audio devices only. UI, state, network and MoQ transport live in Rust. */
@@ -28,6 +33,24 @@ public class WalkieActivity extends NativeActivity {
         getWindow().setNavigationBarColor(0xff142128);
     }
     public boolean isAudioRunning() { return running && foreground; }
+    public boolean copyToClipboard(String text) {
+        if (text == null || text.isEmpty()) return false;
+        ClipboardManager manager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (manager == null) return false;
+        ClipData clip = ClipData.newPlainText("Walkie invite", text);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        runOnUiThread(() -> {
+            try {
+                manager.setPrimaryClip(clip);
+            } catch (Exception ignored) {
+            }
+        });
+        return true;
+    }
     public synchronized boolean startAudio() {
         if (!foreground) return false;
         if (running) return true;

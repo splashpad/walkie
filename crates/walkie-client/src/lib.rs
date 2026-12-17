@@ -11,15 +11,50 @@ use std::{
 };
 
 slint::include_modules!();
+mod admin;
 mod participants;
 type RoomState = Arc<Mutex<participants::Participants>>;
 #[cfg(target_os = "android")]
 mod android;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ApiError {
+    pub(crate) fn client(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn with_status(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status: Some(status),
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self::with_status(403, message)
+    }
+
+    pub(crate) fn is_unauthorized(&self) -> bool {
+        self.status == Some(401)
+    }
+
+    pub(crate) fn is_forbidden(&self) -> bool {
+        self.status == Some(403)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Session {
-    server: String,
-    token: String,
+pub(crate) struct Session {
+    pub server: String,
+    pub token: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Pending {
@@ -28,25 +63,25 @@ struct Pending {
     body: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Member {
-    id: String,
-    name: String,
-    role: String,
+pub(crate) struct Member {
+    pub id: String,
+    pub name: String,
+    pub role: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Message {
-    id: i64,
-    channel_id: String,
-    member_id: String,
-    name: String,
-    body: String,
-    created_at: u64,
+pub(crate) struct Message {
+    pub id: i64,
+    pub channel_id: String,
+    pub member_id: String,
+    pub name: String,
+    pub body: String,
+    pub created_at: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Channel {
-    id: String,
-    name: String,
-    kind: String,
+pub(crate) struct Channel {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
 }
 fn reconcile_channel(channels: &[Channel], current: &mut String) {
     if !channels.iter().any(|c| c.id == *current) {
@@ -54,22 +89,30 @@ fn reconcile_channel(channels: &[Channel], current: &mut String) {
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     #[serde(rename = "self")]
-    me: Member,
-    members: Vec<Member>,
-    messages: Vec<Message>,
+    pub me: Member,
+    pub members: Vec<Member>,
+    pub messages: Vec<Message>,
     #[serde(default)]
-    channels: Vec<Channel>,
+    pub channels: Vec<Channel>,
 }
 
 enum Command {
     Join(String, String, String),
+    ParentSignIn(String, String),
     Send(String, String),
     Channel(String),
     Logout,
+    LoadAdminState,
     Invite,
+    RevokeInvite(String),
+    CreateChannel(String, String),
+    UpdateChannel(String, String, String),
+    SetChannelArchived(String, bool),
     Revoke(String),
+    DeleteMessage(String),
+    FilterAdminMessages(String),
     Voice(bool),
     RestorePending,
     DiscardPending,
@@ -154,6 +197,7 @@ fn build_chat_messages(messages: &[Message], channel: &str, my_id: &str) -> Vec<
         });
         prev = Some((m.member_id.as_str(), m.created_at));
         result.push(ChatMessage {
+            id: m.id.to_string().into(),
             author: m.name.clone().into(),
             initials: participants::initials(&m.name).into(),
             body: m.body.clone().into(),
@@ -168,6 +212,13 @@ fn build_chat_messages(messages: &[Message], channel: &str, my_id: &str) -> Vec<
 fn status(ui: &slint::Weak<AppWindow>, s: impl Into<String>) {
     let s = s.into();
     update(ui, move |w| w.set_status(s.into()));
+}
+fn admin_notice(ui: &slint::Weak<AppWindow>, s: impl Into<String>, is_error: bool) {
+    let s = s.into();
+    update(ui, move |w| {
+        w.set_admin_status(s.into());
+        w.set_admin_status_error(is_error);
+    });
 }
 fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
     reconcile_channel(&state.channels, channel);
@@ -187,6 +238,7 @@ fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
         })
         .collect();
     let me = state.me.clone();
+    let is_parent = admin::is_admin(&me);
     let members_label = format_members_label(state.members.len());
     let members = build_member_rows(&state.members, &me.id);
     let messages = build_chat_messages(&state.messages, channel, &me.id);
@@ -196,18 +248,58 @@ fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
         w.set_channel_kind(selected.kind.into());
         w.set_channels(ModelRc::new(VecModel::from(channels)));
         w.set_self_name(me.name.into());
-        w.set_is_parent(me.role == "admin");
+        w.set_is_parent(is_parent);
+        if !is_parent {
+            w.set_admin_open(false);
+        }
         w.set_members(ModelRc::new(VecModel::from(members)));
         w.set_members_label(members_label.into());
         w.set_messages(ModelRc::new(VecModel::from(messages)));
     });
 }
-fn api(
+fn render_admin(
+    ui: &slint::Weak<AppWindow>,
+    admin_state: &admin::AdminState,
+    filter_channel: &mut String,
+) {
+    if !filter_channel.is_empty() && !admin_state.channels.iter().any(|c| c.id == *filter_channel) {
+        filter_channel.clear();
+    }
+    let now = admin::current_unix_secs();
+    let (active_channels, archived_channels) =
+        admin::build_admin_channel_rows(&admin_state.channels);
+    let channel_filters = admin::build_admin_channel_filters(&admin_state.channels);
+    let (approved_members, revoked_members) = admin::build_admin_member_rows(&admin_state.members);
+    let invites = admin::build_admin_invite_rows(&admin_state.invites, now);
+    let messages = admin::build_admin_message_rows(
+        &admin_state.messages,
+        &admin_state.channels,
+        filter_channel,
+    );
+    let active_channel_count = active_channels.len() as i32;
+    let approved_member_count = approved_members.len() as i32;
+    let available_invite_count = admin::available_invite_count(&admin_state.invites, now) as i32;
+    let selected_filter = filter_channel.clone();
+    update(ui, move |w| {
+        w.set_admin_active_channels(ModelRc::new(VecModel::from(active_channels)));
+        w.set_admin_archived_channels(ModelRc::new(VecModel::from(archived_channels)));
+        w.set_admin_channel_filters(ModelRc::new(VecModel::from(channel_filters)));
+        w.set_admin_approved_members(ModelRc::new(VecModel::from(approved_members)));
+        w.set_admin_revoked_members(ModelRc::new(VecModel::from(revoked_members)));
+        w.set_admin_invites(ModelRc::new(VecModel::from(invites)));
+        w.set_admin_messages(ModelRc::new(VecModel::from(messages)));
+        w.set_admin_message_channel(selected_filter.into());
+        w.set_admin_active_channel_count(active_channel_count);
+        w.set_admin_approved_member_count(approved_member_count);
+        w.set_admin_available_invite_count(available_invite_count);
+    });
+}
+pub(crate) fn api(
     client: &reqwest::blocking::Client,
     session: &Session,
     path: &str,
     data: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ApiError> {
     let url = format!("{}{}", session.server.trim_end_matches('/'), path);
     let mut req = if let Some(data) = data {
         client.post(url).json(&data)
@@ -219,16 +311,19 @@ fn api(
     }
     let response = req
         .send()
-        .map_err(|_| "Can't reach your server. Check your connection.".to_owned())?;
+        .map_err(|_| ApiError::client("Can't reach your server. Check your connection."))?;
     let code = response.status();
-    let body: Value = response
-        .json()
-        .map_err(|_| "The server sent an unexpected response.".to_owned())?;
+    let body: Value = response.json().map_err(|_| {
+        ApiError::with_status(code.as_u16(), "The server sent an unexpected response.")
+    })?;
     if !code.is_success() {
-        return Err(body["error"]
-            .as_str()
-            .unwrap_or("Server request failed")
-            .to_owned());
+        return Err(ApiError::with_status(
+            code.as_u16(),
+            body["error"]
+                .as_str()
+                .unwrap_or("Server request failed")
+                .to_owned(),
+        ));
     }
     Ok(body)
 }
@@ -285,6 +380,10 @@ pub fn run(data_dir: PathBuf) {
         let _ = t.send(Command::Join(s.into(), n.into(), i.into()));
     });
     let t = tx.clone();
+    app.on_parent_sign_in(move |s, token| {
+        let _ = t.send(Command::ParentSignIn(s.into(), token.into()));
+    });
+    let t = tx.clone();
     let ui = app.as_weak();
     app.on_send(move |body| {
         if let Some(w) = ui.upgrade() {
@@ -325,12 +424,80 @@ pub fn run(data_dir: PathBuf) {
         let _ = t.send(Command::Logout);
     });
     let t = tx.clone();
+    let ui = app.as_weak();
+    app.on_open_admin(move || {
+        if let Some(w) = ui.upgrade() {
+            if w.get_is_parent() {
+                w.set_settings(false);
+                w.set_admin_open(true);
+                w.set_admin_status("".into());
+                w.set_admin_status_error(false);
+                let _ = t.send(Command::LoadAdminState);
+            }
+        }
+    });
+    let t = tx.clone();
+    app.on_refresh_admin(move || {
+        let _ = t.send(Command::LoadAdminState);
+    });
+    let t = tx.clone();
     app.on_make_invite(move || {
         let _ = t.send(Command::Invite);
+    });
+    let ui = app.as_weak();
+    app.on_copy_invite(move |text| {
+        let copied = copy_to_clipboard(text.as_str());
+        if let Some(w) = ui.upgrade() {
+            w.set_admin_status(
+                if copied {
+                    "Invite phrase copied."
+                } else {
+                    "Invite phrase selected to copy."
+                }
+                .into(),
+            );
+            w.set_admin_status_error(false);
+        }
+    });
+    let t = tx.clone();
+    app.on_revoke_invite(move |id| {
+        let _ = t.send(Command::RevokeInvite(id.into()));
+    });
+    let t = tx.clone();
+    app.on_create_channel(move |name, kind| {
+        let _ = t.send(Command::CreateChannel(name.into(), kind.into()));
+    });
+    let t = tx.clone();
+    app.on_update_channel(move |id, name, position| {
+        let _ = t.send(Command::UpdateChannel(
+            id.into(),
+            name.into(),
+            position.into(),
+        ));
+    });
+    let t = tx.clone();
+    app.on_set_channel_archived(move |id, archived| {
+        let _ = t.send(Command::SetChannelArchived(id.into(), archived));
+    });
+    let ui = app.as_weak();
+    app.on_step_channel_position(move |delta| {
+        if let Some(w) = ui.upgrade() {
+            let next =
+                admin::step_channel_position(w.get_editing_channel_position().as_str(), delta);
+            w.set_editing_channel_position(next.into());
+        }
     });
     let t = tx.clone();
     app.on_revoke(move |id| {
         let _ = t.send(Command::Revoke(id.into()));
+    });
+    let t = tx.clone();
+    app.on_delete_message(move |id| {
+        let _ = t.send(Command::DeleteMessage(id.into()));
+    });
+    let t = tx.clone();
+    app.on_select_admin_message_channel(move |channel_id| {
+        let _ = t.send(Command::FilterAdminMessages(channel_id.into()));
     });
     let t = tx.clone();
     let ui = app.as_weak();
@@ -409,11 +576,46 @@ fn install_voice(handle: Option<walkie_voice::VoiceHandle>, mic: Arc<AtomicBool>
     #[cfg(not(target_os = "android"))]
     let _ = (handle, mic);
 }
+fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android::copy_to_clipboard(text)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        !text.is_empty()
+    }
+}
 fn play_pcm(peer: String, samples: Vec<i16>) {
     #[cfg(target_os = "android")]
     android::play_pcm(peer, samples);
     #[cfg(not(target_os = "android"))]
     let _ = (peer, samples);
+}
+fn clear_admin_ui(w: &AppWindow) {
+    w.set_admin_open(false);
+    w.set_admin_busy(false);
+    w.set_admin_status("".into());
+    w.set_admin_status_error(false);
+    w.set_new_invite("".into());
+    w.set_new_invite_expiry("".into());
+    w.set_editing_channel_id("".into());
+    w.set_editing_channel_name("".into());
+    w.set_editing_channel_position("".into());
+    w.set_editing_channel_kind("".into());
+    w.set_confirm_kind("".into());
+    w.set_confirm_target_id("".into());
+    w.set_admin_active_channels(ModelRc::default());
+    w.set_admin_archived_channels(ModelRc::default());
+    w.set_admin_channel_filters(ModelRc::default());
+    w.set_admin_approved_members(ModelRc::default());
+    w.set_admin_revoked_members(ModelRc::default());
+    w.set_admin_invites(ModelRc::default());
+    w.set_admin_messages(ModelRc::default());
+    w.set_admin_message_channel("".into());
+    w.set_admin_active_channel_count(0);
+    w.set_admin_approved_member_count(0);
+    w.set_admin_available_invite_count(0);
 }
 fn worker(
     dir: PathBuf,
@@ -434,6 +636,8 @@ fn worker(
     let mut pending: Option<Pending> = load(&pending_path);
     let mut session: Session = load(&session_path);
     let mut state: State = load(&cache_path);
+    let mut admin_state = admin::AdminState::default();
+    let mut admin_message_channel = String::new();
     if session.token.is_empty() {
         state = State::default();
         pending = None;
@@ -471,79 +675,108 @@ fn worker(
         match rx.recv_timeout(Duration::from_millis(150)) {
             Ok(Command::Join(server, name, invite)) => {
                 update(&ui, |w| w.set_busy(true));
-                let result = (|| {
-                    let server = valid_server(&server)?;
+                let result = (|| -> Result<(), ApiError> {
+                    let server = valid_server(&server).map_err(ApiError::client)?;
                     if name.trim().is_empty() || name.chars().count() > 32 {
-                        return Err("Choose a nickname up to 32 characters.".into());
+                        return Err(ApiError::client("Choose a nickname up to 32 characters."));
                     }
-                    let parent = Session {
+                    if invite.trim().is_empty() {
+                        return Err(ApiError::client("Enter your four-word invite phrase."));
+                    }
+                    let empty = Session {
                         server: server.clone(),
-                        token: invite.trim().to_owned(),
+                        token: String::new(),
                     };
-                    let (new_session, new_state) =
-                        if let Ok(value) = api(&client, &parent, "/api/state", None) {
-                            (parent, value)
-                        } else {
-                            let empty = Session {
-                                server: server.clone(),
-                                token: String::new(),
-                            };
-                            let joined = api(
-                                &client,
-                                &empty,
-                                "/api/join",
-                                Some(json!({"name":name.trim(),"invite":invite.trim()})),
-                            )?;
-                            let member: Member = serde_json::from_value(joined["member"].clone())
-                                .map_err(|_| "Missing member")?;
-                            let joined = Session {
-                                server,
-                                token: joined["token"].as_str().ok_or("Missing session")?.into(),
-                            };
-                            // Adopt the consumed invitation immediately, even if the next fetch fails.
-                            session = joined.clone();
-                            state = State {
-                                me: member,
-                                ..State::default()
-                            };
-                            update(&ui, |w| {
-                                w.set_connected(true);
-                                w.set_invite("".into());
-                            });
-                            render(&ui, &state, &mut channel);
-                            save(&session_path, &joined)?;
-                            let value = api(&client, &joined, "/api/state", None)?;
-                            (joined, value)
-                        };
-                    let new_state: State =
-                        serde_json::from_value(new_state).map_err(|_| "Unexpected server state")?;
-                    save(&session_path, &new_session)?;
-                    session = new_session;
+                    let joined = api(
+                        &client,
+                        &empty,
+                        "/api/join",
+                        Some(json!({"name":name.trim(),"invite":invite.trim()})),
+                    )?;
+                    let member: Member = serde_json::from_value(joined["member"].clone())
+                        .map_err(|_| ApiError::client("Missing member"))?;
+                    let new_session = Session {
+                        server: server.clone(),
+                        token: joined["token"]
+                            .as_str()
+                            .ok_or_else(|| ApiError::client("Missing session"))?
+                            .into(),
+                    };
+                    // Adopt the consumed invitation immediately, even if the next fetch fails.
+                    session = new_session.clone();
+                    state = State {
+                        me: member,
+                        ..State::default()
+                    };
+                    let server_display = server.clone();
+                    update(&ui, move |w| {
+                        w.set_connected(true);
+                        w.set_server_url(server_display.into());
+                        w.set_invite("".into());
+                        w.set_parent_token("".into());
+                    });
+                    render(&ui, &state, &mut channel);
+                    save(&session_path, &new_session).map_err(ApiError::client)?;
+                    let value = api(&client, &new_session, "/api/state", None)?;
+                    let new_state: State = serde_json::from_value(value)
+                        .map_err(|_| ApiError::client("Unexpected server state"))?;
                     state = new_state;
+                    admin_state = admin::AdminState::default();
                     let _ = save(&cache_path, &state);
                     update(&ui, |w| {
                         w.set_connected(true);
                         w.set_invite("".into());
+                        w.set_parent_token("".into());
                         w.set_status("".into());
                     });
                     render(&ui, &state, &mut channel);
-                    Ok::<(), String>(())
+                    Ok(())
                 })();
                 if let Err(e) = result {
-                    status(&ui, e);
+                    status(&ui, e.message);
+                }
+                update(&ui, |w| w.set_busy(false));
+            }
+            Ok(Command::ParentSignIn(server, token)) => {
+                update(&ui, |w| w.set_busy(true));
+                let result = (|| -> Result<(), ApiError> {
+                    let (new_session, new_state) = admin::sign_in_parent(&client, &server, &token)?;
+                    save(&session_path, &new_session).map_err(ApiError::client)?;
+                    session = new_session;
+                    state = new_state;
+                    admin_state =
+                        admin::fetch_admin_state(&client, &session, &state.me).unwrap_or_default();
+                    admin_message_channel.clear();
+                    let _ = save(&cache_path, &state);
+                    let server_display = session.server.clone();
+                    update(&ui, move |w| {
+                        w.set_connected(true);
+                        w.set_server_url(server_display.into());
+                        w.set_parent_token("".into());
+                        w.set_invite("".into());
+                        w.set_status("".into());
+                        w.set_admin_status("".into());
+                        w.set_admin_status_error(false);
+                    });
+                    render(&ui, &state, &mut channel);
+                    render_admin(&ui, &admin_state, &mut admin_message_channel);
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    status(&ui, e.message);
                 }
                 update(&ui, |w| w.set_busy(false));
             }
             Ok(Command::Send(ch, body)) => {
                 let result = (|| {
                     if body.trim().is_empty() || body.chars().count() > 2000 {
-                        return Err("Messages can be 1–2,000 characters.".into());
+                        return Err(ApiError::client("Messages can be 1–2,000 characters."));
                     }
                     if let Some(p) = pending.as_ref() {
                         if p.channel != ch || p.body != body.trim() {
-                            return Err(
-                                "Retry your unsent message before sending a different one.".into(),
-                            );
+                            return Err(ApiError::client(
+                                "Retry your unsent message before sending a different one.",
+                            ));
                         }
                     } else {
                         pending = Some(Pending {
@@ -552,14 +785,14 @@ fn worker(
                             body: body.trim().into(),
                         });
                     }
-                    save(&pending_path, &pending)?;
+                    save(&pending_path, &pending).map_err(ApiError::client)?;
                     let p = pending.as_ref().unwrap();
                     let payload = json!({"channel_id":p.channel,"body":p.body,"client_id":p.id});
                     api(&client, &session, "/api/messages", Some(payload.clone()))
                         .or_else(|_| api(&client, &session, "/api/messages", Some(payload)))?;
-                    save(&pending_path, &Option::<Pending>::None)?;
+                    save(&pending_path, &Option::<Pending>::None).map_err(ApiError::client)?;
                     pending = None;
-                    Ok::<(), String>(())
+                    Ok::<(), ApiError>(())
                 })();
                 match result {
                     Ok(()) => {
@@ -577,7 +810,7 @@ fn worker(
                         update(&ui, move |w| {
                             w.set_busy(false);
                             w.set_has_pending(has_pending);
-                            w.set_status(format!("Not sent: {e}").into());
+                            w.set_status(format!("Not sent: {}", e.message).into());
                         });
                     }
                 }
@@ -645,6 +878,8 @@ fn worker(
                 }
                 session = Session::default();
                 state = State::default();
+                admin_state = admin::AdminState::default();
+                admin_message_channel.clear();
                 pending = None;
                 let _ = save(&cache_path, &state);
                 let _ = save(&pending_path, &pending);
@@ -652,47 +887,357 @@ fn worker(
                     w.set_busy(false);
                     w.set_has_pending(false);
                     w.set_draft("".into());
+                    w.set_parent_token("".into());
+                    w.set_invite("".into());
                     w.set_connected(false);
+                    w.set_is_parent(false);
                     w.set_settings(false);
+                    clear_admin_ui(&w);
                     w.set_members(ModelRc::default());
                     w.set_members_label("".into());
                     w.set_messages(ModelRc::default());
-                    w.set_new_invite("".into());
                     w.set_in_voice(false);
                     w.set_mic_on(false);
                     w.set_status("Signed out.".into());
                 });
             }
-            Ok(Command::Invite) => {
-                match api(&client, &session, "/api/admin/invites", Some(json!({}))) {
-                    Ok(value) => {
-                        let invite = value["invite"].as_str().unwrap_or_default().to_owned();
-                        update(&ui, move |w| {
-                            w.set_new_invite(invite.into());
-                            w.set_status(
-                                "One use only. Share privately with someone you know.".into(),
-                            );
-                        });
+            Ok(Command::LoadAdminState) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                match admin::fetch_admin_state(&client, &session, &state.me) {
+                    Ok(next_admin) => {
+                        admin_state = next_admin;
+                        render_admin(&ui, &admin_state, &mut admin_message_channel);
                     }
-                    Err(e) => status(&ui, e),
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
                 }
+                update(&ui, |w| w.set_admin_busy(false));
             }
-            Ok(Command::Revoke(id)) => {
-                match api(
+            Ok(Command::Invite) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                match admin::create_invite(&client, &session, &state.me) {
+                    Ok(created) => {
+                        let expiry = admin::format_invite_expiry(Some(created.expires_at));
+                        let phrase = created.invite;
+                        update(&ui, move |w| {
+                            w.set_new_invite(phrase.into());
+                            w.set_new_invite_expiry(expiry.into());
+                        });
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        admin_notice(&ui, "Invitation ready. Share it privately.", false);
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::RevokeInvite(id)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                let result = id
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::client("Invalid invitation ID."))
+                    .and_then(|invite_id| {
+                        admin::revoke_invite(&client, &session, &state.me, invite_id)
+                    });
+                match result {
+                    Ok(()) => {
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        admin_notice(&ui, "Invitation revoked.", false);
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::CreateChannel(name, kind)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                match admin::create_channel(&client, &session, &state.me, &name, &kind) {
+                    Ok(_) => {
+                        update(&ui, |w| w.set_new_channel_name("".into()));
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        last_poll = Instant::now() - Duration::from_secs(10);
+                        admin_notice(&ui, "Channel created.", false);
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::UpdateChannel(id, name, position_raw)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                let result = admin::parse_channel_position(&position_raw).and_then(|position| {
+                    admin::update_channel(
+                        &client,
+                        &session,
+                        &state.me,
+                        &id,
+                        Some(&name),
+                        Some(position),
+                        None,
+                    )
+                });
+                match result {
+                    Ok(()) => {
+                        update(&ui, |w| {
+                            w.set_editing_channel_id("".into());
+                            w.set_editing_channel_name("".into());
+                            w.set_editing_channel_position("".into());
+                            w.set_editing_channel_kind("".into());
+                        });
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        last_poll = Instant::now() - Duration::from_secs(10);
+                        admin_notice(&ui, "Channel saved.", false);
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::SetChannelArchived(id, archived)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                match admin::update_channel(
                     &client,
                     &session,
-                    "/api/admin/revoke",
-                    Some(json!({"member_id":id.trim()})),
+                    &state.me,
+                    &id,
+                    None,
+                    None,
+                    Some(archived),
                 ) {
-                    Ok(_) => {
-                        status(
+                    Ok(()) => {
+                        let target = id.clone();
+                        update(&ui, move |w| {
+                            if w.get_editing_channel_id().as_str() == target {
+                                w.set_editing_channel_id("".into());
+                            }
+                        });
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        last_poll = Instant::now() - Duration::from_secs(10);
+                        admin_notice(
                             &ui,
-                            "Member removed. Voice access ends on the next membership update.",
+                            if archived {
+                                "Channel archived."
+                            } else {
+                                "Channel restored."
+                            },
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::Revoke(id)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                match admin::revoke_member(&client, &session, &state.me, &id) {
+                    Ok(()) => {
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                            render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        }
+                        admin_notice(
+                            &ui,
+                            "Member access removed. Voice ends on the next membership check.",
+                            false,
                         );
                         last_poll = Instant::now() - Duration::from_secs(10);
                     }
-                    Err(e) => status(&ui, e),
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
                 }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::DeleteMessage(id)) => {
+                update(&ui, |w| w.set_admin_busy(true));
+                let result = id
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::client("Invalid message ID."))
+                    .and_then(|message_id| {
+                        admin::delete_message(&client, &session, &state.me, message_id)
+                            .map(|()| message_id)
+                    });
+                match result {
+                    Ok(deleted_id) => {
+                        state.messages.retain(|m| m.id != deleted_id);
+                        admin_state.messages.retain(|m| m.id != deleted_id);
+                        let _ = save(&cache_path, &state);
+                        render(&ui, &state, &mut channel);
+                        if let Ok(next_admin) =
+                            admin::fetch_admin_state(&client, &session, &state.me)
+                        {
+                            admin_state = next_admin;
+                        }
+                        render_admin(&ui, &admin_state, &mut admin_message_channel);
+                        admin_notice(&ui, "Message removed.", false);
+                        status(&ui, "Message removed.");
+                        last_poll = Instant::now() - Duration::from_secs(10);
+                    }
+                    Err(e) => {
+                        handle_admin_error(
+                            &e,
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                        );
+                    }
+                }
+                update(&ui, |w| w.set_admin_busy(false));
+            }
+            Ok(Command::FilterAdminMessages(channel_id)) => {
+                admin_message_channel = channel_id;
+                render_admin(&ui, &admin_state, &mut admin_message_channel);
             }
             Ok(Command::Voice(join)) => {
                 if join && voice.is_some() {
@@ -853,41 +1398,131 @@ fn worker(
                     }
                 }
                 Err(e) => {
-                    if e == "Invalid or revoked token" || e == "Authentication required" {
-                        generation += 1;
-                        room.lock().unwrap().reset(generation);
-                        if let Some(v) = voice.take() {
-                            v.shutdown();
-                        }
-                        stop_audio();
-                        install_voice(None, mic.clone());
-                        mic.store(false, Ordering::Relaxed);
-                        session = Session::default();
-                        state = State::default();
-                        pending = None;
-                        let _ = save(&session_path, &session);
-                        let _ = save(&cache_path, &state);
-                        let _ = save(&pending_path, &pending);
-                        update(&ui, |w| {
-                            w.set_connected(false);
-                            w.set_has_pending(false);
-                            w.set_draft("".into());
-                            w.set_in_voice(false);
-                            w.set_mic_on(false);
-                            w.set_settings(false);
-                            w.set_members(ModelRc::default());
-                            w.set_members_label("".into());
-                            w.set_messages(ModelRc::default());
-                            w.set_status(
-                                "Your access changed. Ask your grown-up for a new invite.".into(),
-                            );
-                        });
+                    if e.is_unauthorized() {
+                        force_sign_out(
+                            &ui,
+                            &mut session,
+                            &mut state,
+                            &mut admin_state,
+                            &mut admin_message_channel,
+                            &mut pending,
+                            &mut voice,
+                            &mut generation,
+                            &room,
+                            &mic,
+                            &session_path,
+                            &cache_path,
+                            &pending_path,
+                            "Your access changed. Sign in again to continue.",
+                        );
                     } else {
-                        status(&ui, format!("Offline · {e}"));
+                        status(&ui, format!("Offline · {}", e.message));
                     }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn force_sign_out(
+    ui: &slint::Weak<AppWindow>,
+    session: &mut Session,
+    state: &mut State,
+    admin_state: &mut admin::AdminState,
+    admin_message_channel: &mut String,
+    pending: &mut Option<Pending>,
+    voice: &mut Option<walkie_voice::VoiceHandle>,
+    generation: &mut u64,
+    room: &RoomState,
+    mic: &Arc<AtomicBool>,
+    session_path: &PathBuf,
+    cache_path: &PathBuf,
+    pending_path: &PathBuf,
+    reason: &str,
+) {
+    *generation += 1;
+    room.lock().unwrap().reset(*generation);
+    if let Some(v) = voice.take() {
+        v.shutdown();
+    }
+    stop_audio();
+    install_voice(None, mic.clone());
+    mic.store(false, Ordering::Relaxed);
+    *session = Session::default();
+    *state = State::default();
+    *admin_state = admin::AdminState::default();
+    admin_message_channel.clear();
+    *pending = None;
+    let _ = save(session_path, session);
+    let _ = save(cache_path, state);
+    let _ = save(pending_path, pending);
+    let reason = reason.to_owned();
+    update(ui, move |w| {
+        w.set_connected(false);
+        w.set_is_parent(false);
+        w.set_busy(false);
+        w.set_has_pending(false);
+        w.set_draft("".into());
+        w.set_parent_token("".into());
+        w.set_invite("".into());
+        w.set_in_voice(false);
+        w.set_mic_on(false);
+        w.set_settings(false);
+        clear_admin_ui(&w);
+        w.set_members(ModelRc::default());
+        w.set_members_label("".into());
+        w.set_messages(ModelRc::default());
+        w.set_status(reason.into());
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_admin_error(
+    error: &ApiError,
+    ui: &slint::Weak<AppWindow>,
+    session: &mut Session,
+    state: &mut State,
+    admin_state: &mut admin::AdminState,
+    admin_message_channel: &mut String,
+    pending: &mut Option<Pending>,
+    voice: &mut Option<walkie_voice::VoiceHandle>,
+    generation: &mut u64,
+    room: &RoomState,
+    mic: &Arc<AtomicBool>,
+    session_path: &PathBuf,
+    cache_path: &PathBuf,
+    pending_path: &PathBuf,
+) {
+    if error.is_unauthorized() {
+        force_sign_out(
+            ui,
+            session,
+            state,
+            admin_state,
+            admin_message_channel,
+            pending,
+            voice,
+            generation,
+            room,
+            mic,
+            session_path,
+            cache_path,
+            pending_path,
+            "Parent session expired or token rotated. Sign in again.",
+        );
+    } else if error.is_forbidden() {
+        *admin_state = admin::AdminState::default();
+        admin_message_channel.clear();
+        let message = error.message.clone();
+        update(ui, move |w| {
+            clear_admin_ui(&w);
+            w.set_is_parent(false);
+            w.set_status(message.into());
+        });
+    } else {
+        admin_notice(ui, error.message.clone(), true);
+        status(ui, error.message.clone());
     }
 }
 
@@ -1002,6 +1637,7 @@ mod tests {
         ];
         let rows = build_chat_messages(&msgs, "general", "m1");
         assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].id.as_str(), "1");
         assert!(rows[0].mine && !rows[0].grouped);
         assert_eq!(rows[0].initials.as_str(), "A");
         assert!(!rows[1].mine && !rows[1].grouped);
