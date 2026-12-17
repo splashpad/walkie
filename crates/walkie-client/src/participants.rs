@@ -102,8 +102,8 @@ fn matches_identity(member: &str, identity: &str) -> bool {
         .and_then(|s| s.strip_prefix('-'))
         .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
-fn row(name: &str, me: bool, muted: Option<bool>, speaking: bool) -> VoiceParticipant {
-    let initials: String = name
+pub(crate) fn initials(name: &str) -> String {
+    let letters: String = name
         .split_whitespace()
         .take(2)
         .filter_map(|s| s.chars().next())
@@ -112,6 +112,13 @@ fn row(name: &str, me: bool, muted: Option<bool>, speaking: bool) -> VoicePartic
         .chars()
         .take(2)
         .collect();
+    if letters.is_empty() {
+        "?".into()
+    } else {
+        letters
+    }
+}
+fn row(name: &str, me: bool, muted: Option<bool>, speaking: bool) -> VoiceParticipant {
     VoiceParticipant {
         name: if me {
             format!("{name} (you)")
@@ -119,11 +126,7 @@ fn row(name: &str, me: bool, muted: Option<bool>, speaking: bool) -> VoicePartic
             name.into()
         }
         .into(),
-        initials: if initials.is_empty() {
-            "?".into()
-        } else {
-            initials.into()
-        },
+        initials: initials(name).into(),
         muted: muted == Some(true),
         speaking,
         detail: if muted == Some(true) {
@@ -173,5 +176,13 @@ mod tests {
         assert_eq!(p.rows(false).len(), 1);
         p.reset(3);
         assert!(p.rows(false).is_empty());
+    }
+    #[test]
+    fn extracts_initials_for_single_multi_and_empty_names() {
+        assert_eq!(initials("Parent"), "P");
+        assert_eq!(initials("Test Kid"), "TK");
+        assert_eq!(initials("mary jane watson"), "MJ");
+        assert_eq!(initials("   "), "?");
+        assert_eq!(initials(""), "?");
     }
 }

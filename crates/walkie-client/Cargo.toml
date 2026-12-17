@@ -29,5 +29,8 @@ log = "0.4"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 slint-build = "=1.19.1"

@@ -78,6 +78,93 @@ enum Command {
 fn update(ui: &slint::Weak<AppWindow>, f: impl FnOnce(AppWindow) + Send + 'static) {
     let _ = ui.upgrade_in_event_loop(f);
 }
+const MESSAGE_GROUP_WINDOW_SECS: u64 = 300;
+
+fn format_clock_12h(hour: u8, minute: u8) -> String {
+    let (h12, period) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {period}")
+}
+
+fn format_utc_time(unix_secs: u64) -> String {
+    format!(
+        "{:02}:{:02} UTC",
+        unix_secs / 3600 % 24,
+        unix_secs / 60 % 60
+    )
+}
+
+#[cfg(unix)]
+fn local_hour_minute(unix_secs: u64) -> Option<(u8, u8)> {
+    let secs = libc::time_t::try_from(unix_secs).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    let hour = u8::try_from(tm.tm_hour).ok().filter(|&h| h < 24)?;
+    let minute = u8::try_from(tm.tm_min).ok().filter(|&m| m < 60)?;
+    Some((hour, minute))
+}
+
+#[cfg(not(unix))]
+fn local_hour_minute(_unix_secs: u64) -> Option<(u8, u8)> {
+    None
+}
+
+fn format_message_time(unix_secs: u64) -> String {
+    match local_hour_minute(unix_secs) {
+        Some((hour, minute)) => format_clock_12h(hour, minute),
+        None => format_utc_time(unix_secs),
+    }
+}
+
+fn format_members_label(count: usize) -> String {
+    if count == 1 {
+        "1 member".into()
+    } else {
+        format!("{count} members")
+    }
+}
+
+fn build_member_rows(members: &[Member], my_id: &str) -> Vec<MemberRow> {
+    members
+        .iter()
+        .map(|m| MemberRow {
+            id: m.id.clone().into(),
+            name: m.name.clone().into(),
+            initials: participants::initials(&m.name).into(),
+            is_admin: m.role == "admin",
+            is_self: m.id == my_id,
+        })
+        .collect()
+}
+
+fn build_chat_messages(messages: &[Message], channel: &str, my_id: &str) -> Vec<ChatMessage> {
+    let mut result = Vec::new();
+    let mut prev: Option<(&str, u64)> = None;
+    for m in messages.iter().filter(|m| m.channel_id == channel) {
+        let grouped = prev.is_some_and(|(prev_member, prev_ts)| {
+            prev_member == m.member_id
+                && m.created_at.saturating_sub(prev_ts) <= MESSAGE_GROUP_WINDOW_SECS
+        });
+        prev = Some((m.member_id.as_str(), m.created_at));
+        result.push(ChatMessage {
+            author: m.name.clone().into(),
+            initials: participants::initials(&m.name).into(),
+            body: m.body.clone().into(),
+            time: format_message_time(m.created_at).into(),
+            mine: m.member_id == my_id,
+            grouped,
+        });
+    }
+    result
+}
+
 fn status(ui: &slint::Weak<AppWindow>, s: impl Into<String>) {
     let s = s.into();
     update(ui, move |w| w.set_status(s.into()));
@@ -100,29 +187,9 @@ fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
         })
         .collect();
     let me = state.me.clone();
-    let count = state.members.len();
-    let members = state
-        .members
-        .iter()
-        .map(|m| format!("{} · {}", m.id, m.name))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let messages: Vec<ChatMessage> = state
-        .messages
-        .iter()
-        .filter(|m| m.channel_id == *channel)
-        .map(|m| ChatMessage {
-            author: m.name.clone().into(),
-            body: m.body.clone().into(),
-            mine: m.member_id == me.id,
-            time: format!(
-                "{:02}:{:02} UTC",
-                m.created_at / 3600 % 24,
-                m.created_at / 60 % 60
-            )
-            .into(),
-        })
-        .collect();
+    let members_label = format_members_label(state.members.len());
+    let members = build_member_rows(&state.members, &me.id);
+    let messages = build_chat_messages(&state.messages, channel, &me.id);
     update(ui, move |w| {
         w.set_channel(selected.id.into());
         w.set_channel_name(selected.name.into());
@@ -130,8 +197,8 @@ fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
         w.set_channels(ModelRc::new(VecModel::from(channels)));
         w.set_self_name(me.name.into());
         w.set_is_parent(me.role == "admin");
-        w.set_member_list(members.into());
-        w.set_members_label(format!("{} people", count).into());
+        w.set_members(ModelRc::new(VecModel::from(members)));
+        w.set_members_label(members_label.into());
         w.set_messages(ModelRc::new(VecModel::from(messages)));
     });
 }
@@ -587,6 +654,8 @@ fn worker(
                     w.set_draft("".into());
                     w.set_connected(false);
                     w.set_settings(false);
+                    w.set_members(ModelRc::default());
+                    w.set_members_label("".into());
                     w.set_messages(ModelRc::default());
                     w.set_new_invite("".into());
                     w.set_in_voice(false);
@@ -806,6 +875,8 @@ fn worker(
                             w.set_in_voice(false);
                             w.set_mic_on(false);
                             w.set_settings(false);
+                            w.set_members(ModelRc::default());
+                            w.set_members_label("".into());
                             w.set_messages(ModelRc::default());
                             w.set_status(
                                 "Your access changed. Ask your grown-up for a new invite.".into(),
@@ -867,5 +938,99 @@ mod tests {
         ] {
             assert!(valid_server(url).is_err());
         }
+    }
+    #[test]
+    fn formats_12h_clock_and_utc_fallback() {
+        assert_eq!(format_clock_12h(0, 0), "12:00 AM");
+        assert_eq!(format_clock_12h(0, 8), "12:08 AM");
+        assert_eq!(format_clock_12h(9, 5), "9:05 AM");
+        assert_eq!(format_clock_12h(12, 0), "12:00 PM");
+        assert_eq!(format_clock_12h(13, 8), "1:08 PM");
+        assert_eq!(format_clock_12h(23, 59), "11:59 PM");
+        assert_eq!(format_utc_time(4_080), "01:08 UTC");
+        // Out-of-range timestamps safely fall back to UTC without panicking.
+        assert_eq!(format_message_time(u64::MAX), format_utc_time(u64::MAX));
+        let rendered = format_message_time(1_700_000_000);
+        assert!(
+            rendered.ends_with(" AM") || rendered.ends_with(" PM") || rendered.ends_with(" UTC"),
+            "unexpected timestamp format: {rendered}"
+        );
+    }
+    #[test]
+    fn groups_consecutive_messages_from_same_author() {
+        let msgs = vec![
+            Message {
+                id: 1,
+                channel_id: "general".into(),
+                member_id: "m1".into(),
+                name: "Alex".into(),
+                body: "Anyone up for a game?".into(),
+                created_at: 1_000,
+            },
+            Message {
+                id: 2,
+                channel_id: "general".into(),
+                member_id: "m2".into(),
+                name: "Parent".into(),
+                body: "I'll join you in voice.".into(),
+                created_at: 1_010,
+            },
+            Message {
+                id: 3,
+                channel_id: "general".into(),
+                member_id: "m2".into(),
+                name: "Parent".into(),
+                body: "Grab your headphones!".into(),
+                created_at: 1_040,
+            },
+            Message {
+                id: 4,
+                channel_id: "general".into(),
+                member_id: "m2".into(),
+                name: "Parent".into(),
+                body: "Still around?".into(),
+                created_at: 2_000,
+            },
+            Message {
+                id: 5,
+                channel_id: "other".into(),
+                member_id: "m2".into(),
+                name: "Parent".into(),
+                body: "Ignored channel".into(),
+                created_at: 2_005,
+            },
+        ];
+        let rows = build_chat_messages(&msgs, "general", "m1");
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].mine && !rows[0].grouped);
+        assert_eq!(rows[0].initials.as_str(), "A");
+        assert!(!rows[1].mine && !rows[1].grouped);
+        assert_eq!(rows[1].initials.as_str(), "P");
+        assert!(!rows[2].mine && rows[2].grouped);
+        assert!(!rows[3].mine && !rows[3].grouped);
+    }
+    #[test]
+    fn builds_member_rows_and_pluralized_count_label() {
+        assert_eq!(format_members_label(0), "0 members");
+        assert_eq!(format_members_label(1), "1 member");
+        assert_eq!(format_members_label(2), "2 members");
+        let members = vec![
+            Member {
+                id: "p1".into(),
+                name: "Parent Admin".into(),
+                role: "admin".into(),
+            },
+            Member {
+                id: "k1".into(),
+                name: "Alex".into(),
+                role: "member".into(),
+            },
+        ];
+        let rows = build_member_rows(&members, "p1");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_admin && rows[0].is_self);
+        assert_eq!(rows[0].initials.as_str(), "PA");
+        assert!(!rows[1].is_admin && !rows[1].is_self);
+        assert_eq!(rows[1].initials.as_str(), "A");
     }
 }
