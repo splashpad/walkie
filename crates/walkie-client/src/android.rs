@@ -100,6 +100,29 @@ pub fn stop_audio() {
         }
     }
 }
+pub fn copy_to_clipboard(text: &str) -> bool {
+    let Some(host) = HOST.get() else {
+        return false;
+    };
+    let Ok(mut env) = host.vm.attach_current_thread() else {
+        return false;
+    };
+    let Ok(value) = env.new_string(text) else {
+        return false;
+    };
+    let result = env
+        .call_method(
+            host.activity.as_obj(),
+            "copyToClipboard",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(value.as_ref())],
+        )
+        .and_then(|v| v.z());
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(false)
+}
 pub fn play_pcm(peer: String, samples: Vec<i16>) {
     let Some(host) = HOST.get() else {
         return;
