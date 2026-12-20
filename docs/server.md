@@ -1,6 +1,6 @@
 # Self-hosting Walkie
 
-Walkie is a small, invitation-only family server. Python 3.11+ and SQLite; no Python dependencies. Text chat is stored on your server, not end-to-end encrypted. The API supplies authenticated peer discovery; voice media flows directly between clients.
+Walkie is a small, invitation-only family server. Python 3.11+ and SQLite; no Python dependencies. Text chat is stored on your server, not end-to-end encrypted. The API supplies authenticated peer discovery. The Docker image also provides the voice relay.
 
 ## Start locally
 
@@ -18,7 +18,9 @@ Configuration: `WALKIE_ADMIN_TOKEN` (required, minimum 32 characters), `WALKIE_I
 
 ## Docker Compose
 
-With the two environment variables set as above:
+With the two environment variables set as above, configure the public HTTPS
+origin for production, for example `export WALKIE_PUBLIC_ORIGIN=https://walkie.example.com`.
+Use the exact origin without a trailing slash. Then start the gateway.
 
 ```sh
 docker compose up -d --build
@@ -26,6 +28,10 @@ curl http://127.0.0.1:8787/health
 ```
 
 Compose publishes **only host loopback**, persists SQLite in `walkie-data`, and runs as a non-root user with a read-only container filesystem outside that volume. Do not change the published address to `0.0.0.0` as a shortcut for Internet access. Do not run `docker compose down -v` unless you intend to delete family data. Back up SQLite using its online backup API (or stop the service before copying the database and its journal files).
+
+The image runs as UID/GID 1000. Before upgrading an existing volume, back it
+up and verify that this account can write the database, its directory and WAL
+files. Older images may have created the volume under a different UID.
 
 ## Reach it from a phone
 
@@ -93,15 +99,43 @@ python3 -m unittest discover -s server -v
 
 Tests exercise real loopback HTTP: authentication, single-use invitations, role checks, revocation, message validation, restart persistence, idempotency/conflict handling, moderation deletion, and bounded history.
 
-## Peer voice signaling
+## Peer voice and relay setup
 
-Peer discovery is always enabled for authenticated members of active voice channels.
-The server implements POST `/api/voice/p2p/join`, `/poll`, and `/leave`, with
-30-second ephemeral leases and a four-session room limit. No media, relay signing
-key, or media UDP listener is hosted by this service. `/api/voice/join` is removed.
+The Docker gateway listens on port 8787 and supervises the Python API on
+`127.0.0.1:8788`. Forward the whole origin through the HTTPS proxy, including
+`Authorization` and WebSocket upgrades for `/iroh/relay`. Cloudflare Tunnel can
+carry the encrypted relay packets. Keep port 8788 private. The public listener
+returns 404 for `/internal/*`. Test the public path with `GET /iroh/ping` (200)
+and unauthenticated `GET /iroh/relay` (401). No public UDP listener is needed.
 
-A Cloudflare Tunnel can publish the HTTP service on port 8787 behind trusted HTTPS.
-Only configure public exposure with the machine owner's explicit approval. Keep
-bearer authentication and the parent dashboard's separate password enabled.
-Cloudflare carries chat/signaling only; peer-to-peer QUIC requires reachable peer
-addresses, and general cross-NAT connectivity is not yet verified. See [voice](voice.md).
+The embedded relay defaults to `<WALKIE_PUBLIC_ORIGIN>/iroh/`. Configuring
+the origin enables URL-bound V3 handshakes. Without an origin the API advertises
+only the relative path `/iroh/` and clients resolve it against their server.
+Without configured public URLs the gateway cannot negotiate V3.
+
+- `WALKIE_RELAY_PUBLIC_URLS` lists comma-separated canonical URLs accepted in
+  V3 signatures. It replaces the default URL list. Include the URL clients dial.
+- `WALKIE_RELAY_URLS` overrides discovery with up to four comma-separated HTTPS
+  URLs or JSON objects in an array. For example,
+  `[{"url":"https://walkie.example.com/iroh/","quic_port":null,"use_auth":true}]`.
+  Authentication defaults to enabled for the configured gateway URLs only.
+  Only list your own gateways as trusted public URLs. External relays receive
+  no Walkie credentials. Set the override to `[]` for direct-only discovery.
+- Running Python alone defaults to direct-only. For a separately managed API,
+  set `WALKIE_SPAWN_PYTHON=0` on the gateway and `WALKIE_EMBEDDED_RELAY=1` on
+  Python. Set the same random `WALKIE_INTERNAL_SECRET` and public configuration
+  on both. Bind Python to loopback on port 8788 or adjust the gateway's
+  `WALKIE_UPSTREAM_HOST` and `WALKIE_UPSTREAM_PORT`. The Docker supervisor
+  generates the internal secret at startup and runs `/app/walkie_server.py`
+  by default. Override the script with `WALKIE_PYTHON_SCRIPT`.
+
+Authenticated clients POST to `/api/voice/p2p/relay-config`, then `join`, `poll`
+and `leave` under the same prefix. The API keeps endpoint-bound grant hashes
+in memory. An initial 30-second grant remains usable while its matching room
+lease is renewed. The edge checks active grants every two seconds. Leave,
+revocation, expiry and archival close active relay connections and prevent
+reconnects. The removed `/api/voice/join` route still returns 404.
+
+Peers prefer direct IPv4/IPv6 paths and automatically fall back to relayed
+MoQ/QUIC. Audio remains end-to-end encrypted between the authenticated peers.
+The relay can observe traffic metadata. See [voice privacy and testing](voice.md).

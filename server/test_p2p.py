@@ -1,4 +1,4 @@
-"""P2P rendezvous contract: isolation, bounded leases, and no media relay."""
+"""P2P rendezvous contract: isolation, bounded leases, and endpoint-bound grants."""
 import unittest
 import tempfile
 from pathlib import Path
@@ -182,6 +182,79 @@ class P2PSignalingTests(unittest.TestCase):
         valid = self.joined(addresses=['127.0.0.1:4444', '[::1]:4444', '192.168.0.1:4444', '100.64.0.1:4444'])
         self.assertEqual(self.call('poll', {'session_id': valid['session_id'], 'addresses': ['host:44']})[0], 400)
         self.assertEqual(self.call('poll', {'session_id': valid['session_id']})[0], 200)
+
+    def test_relay_config_and_legacy_filtering(self):
+        body = dict(channel_id='voice', endpoint_id='a'*64)
+        self.assertEqual(self.call('relay-config', body, '')[0], 401)
+        self.assertEqual(self.call('relay-config', body)[1]['relays'], [])
+        own = 'https://family.example/iroh/'
+        self.store.relays = [dict(url=own, quic_port=None, use_auth=True),
+                             dict(url='https://other.example/', quic_port=1234, use_auth=False)]
+        kid = self.member(1)
+        legacy = self.joined(token=kid)
+        config = self.call('relay-config', body)[1]
+        self.assertNotIn('auth_token', config['relays'][1])
+        self.assertEqual(self.call('relay-config', body, kid)[0], 409)
+        self.assertEqual(self.join(token=kid, endpoint=body['endpoint_id'])[0], 409)
+        self.assertEqual(self.call('relay-config', dict(body, channel_id=self.room()))[0], 409)
+        self.assertEqual(self.call('join', dict(body, addresses=[], relay_url=own))[0], 400)
+        body.update(addresses=[], capabilities=['iroh-relay-v1'])
+        for bad in [None, 'https://other.invalid/', own+'?token=bad', own.rstrip('/'), '/iroh/', 42]:
+            self.assertEqual(self.call('join', dict(body, relay_url=bad))[0], 400)
+        status, joined = self.call('join', dict(body, relay_url=own))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call('poll', dict(session_id=legacy['session_id']), kid)[1]['peers'], [])
+        modern = self.call('join', dict(body, endpoint_id='b'*64, relay_url=own))[1]
+        peer = next(p for p in modern['peers'] if p['endpoint_id'] == 'a'*64)
+        self.assertEqual((peer['addresses'], peer['relay_url']), ([], own))
+        self.assertNotIn(config['relays'][0]['auth_token'], str(modern))
+        poll = dict(session_id=joined['session_id'])
+        self.assertEqual(self.call('poll', poll)[0], 200)
+        self.assertEqual(self.call('poll', dict(poll, relay_url=None))[0], 400)
+        self.assertEqual(self.call('poll', dict(poll, relay_url='https://unlisted.example/'))[0], 400)
+        self.assertEqual(self.call('poll', dict(poll, relay_url=None, addresses=['[::1]:4444']))[0], 200)
+        self.assertIsNone(self.call('poll', dict(session_id=legacy['session_id']), kid)[1]['peers'][0]['relay_url'])
+
+    def test_grant_renewal_revocation_and_capacity(self):
+        self.store.relays = [dict(url='/iroh/', quic_port=None, use_auth=True)]
+        def grant(i, token=ADMIN):
+            return self.call('relay-config', dict(channel_id='voice', endpoint_id=format(i, '064x')), token)
+
+        def active():
+            return self.store.relay_internal('GET', '/internal/relay-active', {})['endpoint_ids']
+
+        for i in range(4):
+            self.assertEqual(grant(i)[0], 200)
+        self.assertEqual(grant(5)[0], 429)
+        self.now.return_value += 30
+        self.assertEqual(active(), [])
+        kid = self.member(1)
+        endpoint = format(7, '064x')
+        token = grant(7, kid)[1]['relays'][0]['auth_token']
+        self.assertNotIn(token, str(self.store.p2p_relay_grants))
+        session = self.joined(token=kid, endpoint=endpoint)
+        for _ in range(100):
+            self.now.return_value += 20
+            self.assertEqual(self.call('poll', dict(session_id=session['session_id']), kid)[0], 200)
+        data = dict(endpoint_id=endpoint, token=token)
+        self.assertTrue(self.store.relay_internal('POST', '/internal/relay-auth', data)['allow'])
+        self.store.dispatch('POST', '/api/admin/revoke', ADMIN, dict(member_id='member-1'))
+        self.assertFalse(self.store.relay_internal('POST', '/internal/relay-auth', data)['allow'])
+        for reason in ('leave', 'expiry', 'archive'):
+            grant(7)
+            session = self.joined(endpoint=endpoint)
+            self.assertEqual(active(), [endpoint])
+            if reason == 'leave':
+                self.call('leave', dict(session_id=session['session_id']))
+            elif reason == 'expiry':
+                self.now.return_value += 31
+            else:
+                self.store.dispatch('POST', '/api/admin/channels/update', ADMIN, dict(id='voice', archived=True))
+            self.assertEqual(active(), [])
+
+    def test_mapped_addresses_rejected(self):
+        for host in ('127.0.0.1', '192.168.1.1', '0.0.0.0', '224.0.0.1'):
+            self.assertEqual(self.join(addresses=[f'[::ffff:{host}]:4444'])[0], 400)
 
     def test_restart_does_not_preserve_presence(self):
         first = self.joined()

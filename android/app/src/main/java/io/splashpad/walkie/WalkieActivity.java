@@ -8,6 +8,12 @@ import android.content.ClipboardManager;
 import android.content.pm.PackageManager;
 import android.media.*;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
@@ -18,6 +24,23 @@ public class WalkieActivity extends NativeActivity {
     static { System.loadLibrary("walkie"); }
     private static native void onPcm(short[] pcm, int count);
     private static native void onBackground();
+    private static native void onNetworkChanged();
+    private final Handler networkHandler = new Handler(Looper.getMainLooper());
+    private final Runnable refreshNetwork = () -> { if (this.foreground) onNetworkChanged(); };
+    private ConnectivityManager networks;
+    private final ConnectivityManager.NetworkCallback networkCallback =
+            new ConnectivityManager.NetworkCallback() {
+        private void refresh() {
+            if (foreground) {
+                networkHandler.removeCallbacks(refreshNetwork);
+                networkHandler.postDelayed(refreshNetwork, 250);
+            }
+        }
+        @Override public void onAvailable(Network network) { refresh(); }
+        @Override public void onLost(Network network) { refresh(); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { refresh(); }
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties link) { refresh(); }
+    };
     private volatile boolean running = false;
     private volatile boolean foreground = false;
     private AudioRecord recorder;
@@ -119,7 +142,30 @@ public class WalkieActivity extends NativeActivity {
         synchronized(peers){peers.clear();lastSeen.clear();}
         ((AudioManager)getSystemService(AUDIO_SERVICE)).setMode(AudioManager.MODE_NORMAL);
     }
-    @Override protected void onResume(){super.onResume();foreground=true;}
-    @Override protected void onPause(){foreground=false;onBackground();stopAudio();super.onPause();}
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        if (networks == null) {
+            try {
+                ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+                if (manager != null) {
+                    manager.registerDefaultNetworkCallback(networkCallback, networkHandler);
+                    networks = manager;
+                }
+            } catch (RuntimeException ignored) { /* The room also polls for route changes. */ }
+        }
+    }
+    @Override protected void onPause() {
+        foreground = false;
+        networkHandler.removeCallbacks(refreshNetwork);
+        if (networks != null) {
+            try { networks.unregisterNetworkCallback(networkCallback); }
+            catch (RuntimeException ignored) { /* Already unregistered. */ }
+            networks = null;
+        }
+        onBackground();
+        stopAudio();
+        super.onPause();
+    }
     @Override protected void onDestroy(){stopAudio();super.onDestroy();}
 }

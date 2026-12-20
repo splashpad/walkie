@@ -32,9 +32,11 @@ after verifying the exact distributable and its upgrade path.
 
 ## Documented limitations
 
-Voice is foreground-only, direct peer QUIC with server-trusted identity discovery.
-Four sessions per room; PCM rather than Opus. Roster polling is every two seconds
-with a four-second HTTP timeout; the first failure tears down media. Crashed
-presence expires after 30 seconds. No media fallback exists. General NAT traversal
-and real-phone microphone/playback, lifecycle, and battery acceptance remain
-pending. See [voice architecture and acceptance](voice.md).
+Version 1.3.1 (code 12) keeps foreground-only voice and four sessions per room.
+Verify direct IPv4/IPv6 paths and forced fallback via the authenticated
+`/iroh/` WebSocket. Audio remains end-to-end encrypted between QUIC peers.
+The server assigns identities and the relay sees traffic metadata. Verify
+1.3.0 coexistence, Wi-Fi to cellular handoff, revocation, lease expiry and
+reconnect during a sustained call. Confirm the existing data volume is writable
+by UID 1000 before upgrading. Physical microphone, playback and battery tests
+remain pending. See [voice acceptance](voice.md).

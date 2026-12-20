@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/walkie-client", "crates/walkie-voice"]
+members = ["crates/walkie-client", "crates/walkie-voice", "crates/walkie-relay"]
 resolver = "2"
 
 [profile.release]
