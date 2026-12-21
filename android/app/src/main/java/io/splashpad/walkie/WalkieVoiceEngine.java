@@ -401,6 +401,10 @@ public final class WalkieVoiceEngine {
     private void acquireAudioModeAndRoute(AudioSession session, AudioManager audio) {
         synchronized (audioOwnerLock) {
             if (!session.active.get()) return;
+            if (audioOwnerSessionId != 0 && audioOwnerSessionId != session.sessionId) {
+                // Reset any previous session's SCO receiver/timeout before transferring ownership.
+                stopScoLocked(audio);
+            }
             if (!engineOwnsAudioMode) {
                 if (Build.VERSION.SDK_INT >= 31) enginePreviousDevice = audio.getCommunicationDevice();
                 else enginePreviousSpeaker = audio.isSpeakerphoneOn();
@@ -474,9 +478,15 @@ public final class WalkieVoiceEngine {
                     if (engineScoReceiver == null) {
                         engineScoReceiver = new BroadcastReceiver() {
                             @Override public void onReceive(Context ctx, Intent intent) {
+                                boolean initialSticky = isInitialStickyBroadcast();
                                 int scoState = intent.getIntExtra(
                                         AudioManager.EXTRA_SCO_AUDIO_STATE,
                                         AudioManager.SCO_AUDIO_STATE_DISCONNECTED);
+                                // Ignore a cached pre-request DISCONNECTED sticky broadcast;
+                                // preserve an already-CONNECTED sticky state.
+                                if (initialSticky && scoState != AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                                    return;
+                                }
                                 resources.execute(() -> onScoStateChanged(sid, audio, scoState));
                             }
                         };
@@ -681,7 +691,9 @@ public final class WalkieVoiceEngine {
                 if (player.getState() != AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("No output");
                 if (!active.get()) return;
                 player.play();
+                if (!active.get()) return;
                 recorder.startRecording();
+                if (!active.get()) return;
                 if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING
                         || player.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                     throw new IllegalStateException("Audio device did not start");

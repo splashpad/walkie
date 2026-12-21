@@ -497,17 +497,24 @@ fn valid_server(value: &str) -> Result<String, String> {
 // sign-outs. A failed retry on a recreated Activity must not discard an older
 // in-flight enrollment whose single-use invite the server already consumed,
 // while a committed replacement sign-in or explicit sign-out always wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogoutStatus {
+    None,
+    Pending,
+    Failed,
+    Committed,
+}
 struct CredentialState {
     next_op: u64,
     committed_epoch: u64,
     logout_epoch: u64,
-    logout_erased_epoch: u64,
+    logout_status: LogoutStatus,
 }
 static CREDENTIAL_STATE: Mutex<CredentialState> = Mutex::new(CredentialState {
     next_op: 0,
     committed_epoch: 0,
     logout_epoch: 0,
-    logout_erased_epoch: 0,
+    logout_status: LogoutStatus::None,
 });
 fn begin_enrollment() -> u64 {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
@@ -518,25 +525,40 @@ fn enrollment_valid(op: u64) -> bool {
     let state = CREDENTIAL_STATE.lock().unwrap();
     op > state.logout_epoch && op > state.committed_epoch
 }
-fn committed_credential_epoch() -> u64 {
-    CREDENTIAL_STATE.lock().unwrap().committed_epoch
-}
-// Read session and its corresponding committed epoch atomically so a replacement
-// Activity can neither resurrect a pending sign-out nor miss a concurrent commit.
-fn load_credentials(path: &PathBuf) -> (Session, u64) {
+fn credential_snapshot() -> (u64, LogoutStatus) {
     let state = CREDENTIAL_STATE.lock().unwrap();
-    if state.logout_epoch > state.logout_erased_epoch {
-        return (Session::default(), state.committed_epoch);
-    }
-    (load(path), state.committed_epoch)
+    (state.committed_epoch, state.logout_status)
 }
-fn commit_enrollment(op: u64, path: &PathBuf, session: &Session) -> Result<(), String> {
+// Read session, committed epoch and logout state atomically so a replacement
+// Activity can neither resurrect a pending/failed sign-out nor miss a commit.
+fn load_credentials(path: &PathBuf) -> (Session, u64, LogoutStatus) {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    if state.logout_status != LogoutStatus::None {
+        return (
+            Session::default(),
+            state.committed_epoch,
+            state.logout_status,
+        );
+    }
+    (load(path), state.committed_epoch, LogoutStatus::None)
+}
+fn commit_enrollment(
+    op: u64,
+    session_path: &PathBuf,
+    cache_path: &PathBuf,
+    pending_path: &PathBuf,
+    session: &Session,
+) -> Result<(), String> {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
     if op <= state.logout_epoch || op <= state.committed_epoch {
         return Err("Sign-in superseded.".into());
     }
-    write_state(None, path, session)?;
+    write_state(None, session_path, session)?;
+    // Clear any prior account's cache/outbox atomically with the new credentials.
+    let _ = write_state(None, cache_path, &State::default());
+    let _ = write_state(None, pending_path, &Option::<Pending>::None);
     state.committed_epoch = op;
+    state.logout_status = LogoutStatus::None;
     Ok(())
 }
 fn begin_logout() -> u64 {
@@ -545,6 +567,7 @@ fn begin_logout() -> u64 {
     let op = state.next_op;
     state.logout_epoch = op;
     state.committed_epoch = op;
+    state.logout_status = LogoutStatus::Pending;
     op
 }
 fn commit_logout_durable(
@@ -557,28 +580,48 @@ fn commit_logout_durable(
     if state.committed_epoch > op {
         return Ok(false);
     }
-    write_state(None, session_path, &Session::default())?;
-    state.logout_erased_epoch = state.logout_erased_epoch.max(op);
+    if state.logout_epoch == op && state.logout_status == LogoutStatus::Committed {
+        return Ok(true);
+    }
+    if let Err(err) = write_state(None, session_path, &Session::default()) {
+        state.logout_status = LogoutStatus::Failed;
+        return Err(err);
+    }
+    state.logout_status = LogoutStatus::Committed;
     let _ = write_state(None, cache_path, &State::default());
     let _ = write_state(None, pending_path, &Option::<Pending>::None);
     Ok(true)
+}
+// Fence account-scoped cache and outbox writes against the owning credential
+// epoch so an in-flight poll or queued Send cannot repopulate erased files.
+fn save_account_data(
+    lifetime: &Lifetime,
+    expected_epoch: u64,
+    path: &PathBuf,
+    value: &impl Serialize,
+) -> Result<(), String> {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    if state.committed_epoch != expected_epoch || state.logout_status != LogoutStatus::None {
+        return Err("Session changed.".into());
+    }
+    write_state(Some(lifetime), path, value)
 }
 // The credential commit is independent of the Activity. Only subsequent
 // UI and cache updates are scoped to the Activity that made the request.
 fn complete_enrollment(
     lifetime: &Lifetime,
     op: u64,
-    path: &PathBuf,
+    session_path: &PathBuf,
+    cache_path: &PathBuf,
+    pending_path: &PathBuf,
     session: &Session,
 ) -> Result<bool, ApiError> {
-    commit_enrollment(op, path, session).map_err(ApiError::client)?;
+    commit_enrollment(op, session_path, cache_path, pending_path, session)
+        .map_err(ApiError::client)?;
     Ok(!lifetime.stopped())
 }
 
 static FILE_IO: Mutex<()> = Mutex::new(());
-fn save(lifetime: &Lifetime, path: &PathBuf, value: &impl Serialize) -> Result<(), String> {
-    write_state(Some(lifetime), path, value)
-}
 fn write_state(
     lifetime: Option<&Lifetime>,
     path: &PathBuf,
@@ -993,14 +1036,21 @@ fn worker(
     let session_path = dir.join("session.json");
     let cache_path = dir.join("cache.json");
     let pending_path = dir.join("outgoing.json");
-    let mut pending: Option<Pending> = load(&pending_path);
-    let (mut session, mut seen_credential_epoch) = load_credentials(&session_path);
-    let mut state: State = load(&cache_path);
+    let (mut session, mut seen_credential_epoch, initial_logout) = load_credentials(&session_path);
+    let mut pending: Option<Pending> = if session.token.is_empty() {
+        None
+    } else {
+        load(&pending_path)
+    };
+    let mut state: State = if session.token.is_empty() {
+        State::default()
+    } else {
+        load(&cache_path)
+    };
     let mut admin_state = admin::AdminState::default();
     let mut admin_message_channel = String::new();
-    if session.token.is_empty() {
-        state = State::default();
-        pending = None;
+    if initial_logout == LogoutStatus::Failed {
+        status(&ui, "Couldn't clear this device. Try sign out again.");
     }
     let mut channel = "general".to_string();
     if let Some(p) = pending.as_ref() {
@@ -1032,12 +1082,75 @@ fn worker(
             teardown_voice(&ui, &mut voice, MUTED_START);
             break;
         }
+        let (snap_epoch, snap_logout) = credential_snapshot();
+        if snap_epoch > seen_credential_epoch && snap_logout != LogoutStatus::Pending {
+            let (reloaded, current_epoch, logout_status) = load_credentials(&session_path);
+            if logout_status == LogoutStatus::Committed {
+                seen_credential_epoch = current_epoch;
+                if !session.token.is_empty() {
+                    teardown_voice(&ui, &mut voice, MUTED_START);
+                    session = Session::default();
+                    state = State::default();
+                    admin_state = admin::AdminState::default();
+                    admin_message_channel.clear();
+                    pending = None;
+                    update(&ui, |w| {
+                        w.set_busy(false);
+                        w.set_has_pending(false);
+                        w.set_draft("".into());
+                        w.set_parent_token("".into());
+                        w.set_invite("".into());
+                        w.set_connected(false);
+                        w.set_is_parent(false);
+                        w.set_settings(false);
+                        clear_admin_ui(&w);
+                        w.set_members(ModelRc::default());
+                        w.set_members_label("".into());
+                        w.set_messages(ModelRc::default());
+                        w.set_in_voice(false);
+                        w.set_mic_on(false);
+                        w.set_status("Signed out.".into());
+                    });
+                }
+            } else if logout_status == LogoutStatus::Failed {
+                seen_credential_epoch = current_epoch;
+                teardown_voice(&ui, &mut voice, MUTED_START);
+                session = Session::default();
+                state = State::default();
+                admin_state = admin::AdminState::default();
+                admin_message_channel.clear();
+                pending = None;
+                // Keep sign-out retry reachable; never claim success when disk erasure failed.
+                status(&ui, "Couldn't clear this device. Try sign out again.");
+            } else if logout_status == LogoutStatus::None {
+                seen_credential_epoch = current_epoch;
+                if !reloaded.token.is_empty() && reloaded.token != session.token {
+                    session = reloaded;
+                    state = State::default();
+                    pending = None;
+                    last_poll = Instant::now() - Duration::from_secs(10);
+                    let server = session.server.clone();
+                    update(&ui, move |w| {
+                        w.set_connected(true);
+                        w.set_server_url(server.into());
+                        w.set_busy(false);
+                        w.set_invite("".into());
+                        w.set_parent_token("".into());
+                        w.set_status("".into());
+                    });
+                }
+            }
+        }
         {
             let mut live = room.lock().unwrap();
             live.members = state.members.clone();
             live.me = state.me.clone();
         }
         let command = rx.recv_timeout(Duration::from_millis(150));
+        // If a logout started while idle/blocked, do not execute queued authenticated
+        // commands for the retiring session; let Logout or reconciliation run first.
+        let (cmd_epoch, cmd_logout) = credential_snapshot();
+        let session_stale = cmd_epoch != seen_credential_epoch || cmd_logout != LogoutStatus::None;
         match command {
             _ if ui.lifetime.stopped() => {
                 teardown_voice(&ui, &mut voice, MUTED_START);
@@ -1075,12 +1188,20 @@ fn worker(
                             .ok_or_else(|| ApiError::client("Missing session"))?
                             .into(),
                     };
-                    if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
+                    if !complete_enrollment(
+                        &ui.lifetime,
+                        epoch,
+                        &session_path,
+                        &cache_path,
+                        &pending_path,
+                        &new_session,
+                    )? {
                         return Ok(());
                     }
                     seen_credential_epoch = epoch;
                     // Adopt the consumed invitation immediately, even if the next fetch fails.
                     session = new_session.clone();
+                    pending = None;
                     state = State {
                         me: member,
                         ..State::default()
@@ -1098,7 +1219,8 @@ fn worker(
                         .map_err(|_| ApiError::client("Unexpected server state"))?;
                     state = new_state;
                     admin_state = admin::AdminState::default();
-                    let _ = save(&ui.lifetime, &cache_path, &state);
+                    let _ =
+                        save_account_data(&ui.lifetime, seen_credential_epoch, &cache_path, &state);
                     update(&ui, |w| {
                         w.set_connected(true);
                         w.set_invite("".into());
@@ -1117,16 +1239,25 @@ fn worker(
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
                     let (new_session, new_state) = admin::sign_in_parent(&client, &server, &token)?;
-                    if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
+                    if !complete_enrollment(
+                        &ui.lifetime,
+                        epoch,
+                        &session_path,
+                        &cache_path,
+                        &pending_path,
+                        &new_session,
+                    )? {
                         return Ok(());
                     }
                     seen_credential_epoch = epoch;
                     session = new_session;
+                    pending = None;
                     state = new_state;
                     admin_state =
                         admin::fetch_admin_state(&client, &session, &state.me).unwrap_or_default();
                     admin_message_channel.clear();
-                    let _ = save(&ui.lifetime, &cache_path, &state);
+                    let _ =
+                        save_account_data(&ui.lifetime, seen_credential_epoch, &cache_path, &state);
                     let server_display = session.server.clone();
                     update(&ui, move |w| {
                         w.set_connected(true);
@@ -1148,6 +1279,9 @@ fn worker(
             }
             Ok(Command::Send(ch, body)) => {
                 let result = (|| {
+                    if session_stale || session.token.is_empty() {
+                        return Err(ApiError::client("Signed out."));
+                    }
                     if body.trim().is_empty() || body.chars().count() > 2000 {
                         return Err(ApiError::client("Messages can be 1–2,000 characters."));
                     }
@@ -1164,13 +1298,19 @@ fn worker(
                             body: body.trim().into(),
                         });
                     }
-                    save(&ui.lifetime, &pending_path, &pending).map_err(ApiError::client)?;
+                    save_account_data(&ui.lifetime, seen_credential_epoch, &pending_path, &pending)
+                        .map_err(ApiError::client)?;
                     let p = pending.as_ref().unwrap();
                     let payload = json!({"channel_id":p.channel,"body":p.body,"client_id":p.id});
                     api(&client, &session, "/api/messages", Some(payload.clone()))
                         .or_else(|_| api(&client, &session, "/api/messages", Some(payload)))?;
-                    save(&ui.lifetime, &pending_path, &Option::<Pending>::None)
-                        .map_err(ApiError::client)?;
+                    save_account_data(
+                        &ui.lifetime,
+                        seen_credential_epoch,
+                        &pending_path,
+                        &Option::<Pending>::None,
+                    )
+                    .map_err(ApiError::client)?;
                     pending = None;
                     Ok::<(), ApiError>(())
                 })();
@@ -1211,7 +1351,12 @@ fn worker(
                 }
             }
             Ok(Command::DiscardPending) => {
-                match save(&ui.lifetime, &pending_path, &Option::<Pending>::None) {
+                match save_account_data(
+                    &ui.lifetime,
+                    seen_credential_epoch,
+                    &pending_path,
+                    &Option::<Pending>::None,
+                ) {
                     Ok(()) => {
                         pending = None;
                         update(&ui, |w| {
@@ -1240,6 +1385,7 @@ fn worker(
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(e) => {
+                        seen_credential_epoch = credential_snapshot().0;
                         status(
                             &ui,
                             format!("Couldn't clear this device: {e}. Try sign out again."),
@@ -1247,7 +1393,7 @@ fn worker(
                         continue;
                     }
                 }
-                seen_credential_epoch = committed_credential_epoch();
+                seen_credential_epoch = credential_snapshot().0;
                 session = Session::default();
                 state = State::default();
                 admin_state = admin::AdminState::default();
@@ -1554,7 +1700,12 @@ fn worker(
                     Ok(deleted_id) => {
                         state.messages.retain(|m| m.id != deleted_id);
                         admin_state.messages.retain(|m| m.id != deleted_id);
-                        let _ = save(&ui.lifetime, &cache_path, &state);
+                        let _ = save_account_data(
+                            &ui.lifetime,
+                            seen_credential_epoch,
+                            &cache_path,
+                            &state,
+                        );
                         render(&ui, &state, &mut channel);
                         if let Ok(next_admin) =
                             admin::fetch_admin_state(&client, &session, &state.me)
@@ -1608,7 +1759,7 @@ fn worker(
                 channel_id,
             }) => {
                 let valid = || ui.lifetime.can_join(join_gen, &channel_id, &channel);
-                if !valid() {
+                if session_stale || session.token.is_empty() || !valid() {
                     ui.lifetime.finish_join(join_gen);
                     voice.sync(&ui);
                     continue;
@@ -1734,48 +1885,12 @@ fn worker(
         if ui.lifetime.stopped() {
             continue;
         }
-        if committed_credential_epoch() > seen_credential_epoch {
-            let (reloaded, current_epoch) = load_credentials(&session_path);
-            seen_credential_epoch = current_epoch;
-            if reloaded.token.is_empty() && !session.token.is_empty() {
-                teardown_voice(&ui, &mut voice, MUTED_START);
-                session = Session::default();
-                state = State::default();
-                admin_state = admin::AdminState::default();
-                admin_message_channel.clear();
-                pending = None;
-                update(&ui, |w| {
-                    w.set_busy(false);
-                    w.set_has_pending(false);
-                    w.set_draft("".into());
-                    w.set_parent_token("".into());
-                    w.set_invite("".into());
-                    w.set_connected(false);
-                    w.set_is_parent(false);
-                    w.set_settings(false);
-                    clear_admin_ui(&w);
-                    w.set_members(ModelRc::default());
-                    w.set_members_label("".into());
-                    w.set_messages(ModelRc::default());
-                    w.set_in_voice(false);
-                    w.set_mic_on(false);
-                    w.set_status("Signed out.".into());
-                });
-            } else if !reloaded.token.is_empty() && reloaded.token != session.token {
-                session = reloaded;
-                last_poll = Instant::now() - Duration::from_secs(10);
-                let server = session.server.clone();
-                update(&ui, move |w| {
-                    w.set_connected(true);
-                    w.set_server_url(server.into());
-                    w.set_busy(false);
-                    w.set_invite("".into());
-                    w.set_parent_token("".into());
-                    w.set_status("".into());
-                });
-            }
-        }
-        if !session.token.is_empty() && last_poll.elapsed() >= Duration::from_secs(2) {
+        let (poll_epoch, poll_logout) = credential_snapshot();
+        if !session.token.is_empty()
+            && poll_epoch == seen_credential_epoch
+            && poll_logout == LogoutStatus::None
+            && last_poll.elapsed() >= Duration::from_secs(2)
+        {
             last_poll = Instant::now();
             match api(&client, &session, "/api/state", None) {
                 Ok(value) => {
@@ -1796,8 +1911,17 @@ fn worker(
                                 _ => {}
                             }
                         }
+                        if save_account_data(
+                            &ui.lifetime,
+                            seen_credential_epoch,
+                            &cache_path,
+                            &next,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
                         state = next;
-                        let _ = save(&ui.lifetime, &cache_path, &state);
                         render(&ui, &state, &mut channel);
                         update(&ui, |w| {
                             let current = w.get_status();
@@ -1853,19 +1977,21 @@ fn force_sign_out(
     admin_message_channel.clear();
     *pending = None;
     {
-        let mut state = CREDENTIAL_STATE.lock().unwrap();
+        let mut cred = CREDENTIAL_STATE.lock().unwrap();
         if !ui.lifetime.stopped() {
-            state.next_op += 1;
-            let op = state.next_op;
-            state.logout_epoch = op;
-            state.committed_epoch = op;
+            cred.next_op += 1;
+            let op = cred.next_op;
+            cred.logout_epoch = op;
+            cred.committed_epoch = op;
             if write_state(None, session_path, session).is_ok() {
-                state.logout_erased_epoch = state.logout_erased_epoch.max(op);
+                cred.logout_status = LogoutStatus::Committed;
+                let _ = write_state(None, cache_path, state);
+                let _ = write_state(None, pending_path, pending);
+            } else {
+                cred.logout_status = LogoutStatus::Failed;
             }
         }
     }
-    let _ = save(&ui.lifetime, cache_path, state);
-    let _ = save(&ui.lifetime, pending_path, pending);
     let reason = reason.to_owned();
     update(ui, move |w| {
         w.set_connected(false);
@@ -2003,35 +2129,69 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker_lifetime = lifetime.clone();
         let path = file.clone();
+        let cache_for_worker = cache.clone();
+        let pending_for_worker = pending_file.clone();
         let worker = std::thread::spawn(move || {
             let response = rx.recv().unwrap();
-            complete_enrollment(&worker_lifetime, enrollment, &path, &response)
+            complete_enrollment(
+                &worker_lifetime,
+                enrollment,
+                &path,
+                &cache_for_worker,
+                &pending_for_worker,
+                &response,
+            )
         });
         lifetime.stop();
         tx.send(old.clone()).unwrap();
         assert!(!worker.join().unwrap().unwrap());
         assert_eq!(load::<Session>(&file).token, old.token);
 
+        // Account A writes cache/pending under its owning epoch; after logout starts,
+        // stale epoch writes are rejected so A cannot repopulate cache or outbox.
+        let active_lifetime = Lifetime::new();
+        assert!(save_account_data(&active_lifetime, enrollment, &cache, &"account-a").is_ok());
+        assert!(save_account_data(&active_lifetime, enrollment, &pending_file, &"draft-a").is_ok());
+
         // Pending logout blocks replacement Activity from resurrecting old on-disk token
         // even before the dedicated logout thread finishes erasing session.json.
         let logout = begin_logout();
-        let (during_logout, logout_seen) = load_credentials(&file);
+        assert!(save_account_data(&active_lifetime, enrollment, &cache, &"stale-a").is_err());
+        let (during_logout, logout_seen, during_status) = load_credentials(&file);
         assert!(during_logout.token.is_empty());
         assert_eq!(logout_seen, logout);
+        assert_eq!(during_status, LogoutStatus::Pending);
+
+        // Failed erasure keeps LogoutStatus::Failed (never claims Committed) while
+        // still leaving the unwritable token path distinct from a clean sign-out.
+        let bad_path = dir.join("missing-dir").join("session.json");
+        assert!(commit_logout_durable(logout, &bad_path, &cache, &pending_file).is_err());
+        let (after_fail, _, fail_status) = load_credentials(&file);
+        assert!(after_fail.token.is_empty());
+        assert_eq!(fail_status, LogoutStatus::Failed);
+        assert_eq!(load::<Session>(&file).token, old.token);
+
+        // Retrying logout against the writable path transitions to Committed and clears files.
         assert!(commit_logout_durable(logout, &file, &cache, &pending_file).unwrap());
+        assert_eq!(load_credentials(&file).2, LogoutStatus::Committed);
         assert!(load::<Session>(&file).token.is_empty());
-        assert!(complete_enrollment(&lifetime, enrollment, &file, &old).is_err());
+        assert!(load::<Option<Pending>>(&pending_file).is_none());
+        assert!(
+            complete_enrollment(&lifetime, enrollment, &file, &cache, &pending_file, &old).is_err()
+        );
         assert!(load::<Session>(&file).token.is_empty());
 
-        // Atomic load_credentials pairs session snapshot with epoch so subsequent commit is observed.
-        let (empty_before, epoch_before) = load_credentials(&file);
-        assert!(empty_before.token.is_empty());
+        // A newer committed enrollment supersedes an earlier uncompleted logout
+        // and clears any stale account cache/outbox atomically.
+        let uncompleted_logout = begin_logout();
         let late_join = begin_enrollment();
-        commit_enrollment(late_join, &file, &old).unwrap();
-        assert!(committed_credential_epoch() > epoch_before);
-        let (restored, epoch_after) = load_credentials(&file);
+        assert!(late_join > uncompleted_logout);
+        commit_enrollment(late_join, &file, &cache, &pending_file, &old).unwrap();
+        assert!(!commit_logout_durable(uncompleted_logout, &file, &cache, &pending_file).unwrap());
+        let (restored, epoch_after, status_after) = load_credentials(&file);
         assert_eq!(restored.token, old.token);
         assert_eq!(epoch_after, late_join);
+        assert_eq!(status_after, LogoutStatus::None);
 
         // A newer committed enrollment still supersedes an older in-flight attempt.
         let pending = begin_enrollment();
@@ -2039,13 +2199,17 @@ mod tests {
         commit_enrollment(
             newer,
             &file,
+            &cache,
+            &pending_file,
             &Session {
                 token: "parent".into(),
                 ..old.clone()
             },
         )
         .unwrap();
-        assert!(complete_enrollment(&lifetime, pending, &file, &old).is_err());
+        assert!(
+            complete_enrollment(&lifetime, pending, &file, &cache, &pending_file, &old).is_err()
+        );
         assert_eq!(load::<Session>(&file).token, "parent");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2067,8 +2231,8 @@ mod tests {
         assert!(current.id > previous.id);
         let file = std::env::temp_dir().join(format!("walkie-{}.json", uuid::Uuid::new_v4()));
         previous.shutdown_flag.store(true, Ordering::Relaxed);
-        save(&current, &file, &"current").unwrap();
-        assert!(save(&previous, &file, &"stale").is_err());
+        write_state(Some(&current), &file, &"current").unwrap();
+        assert!(write_state(Some(&previous), &file, &"stale").is_err());
         assert_eq!(load::<String>(&file), "current");
         std::fs::remove_file(file).unwrap();
     }
