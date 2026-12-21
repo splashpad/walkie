@@ -2,7 +2,11 @@
 use super::*;
 use crate::p2p::{Call, NetworkMode, Offer, Peer, Route, iroh};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, net::SocketAddr};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     task::{AbortHandle, JoinSet},
     time::Instant,
@@ -120,27 +124,30 @@ struct Leave<'a> {
 }
 // Sample both clocks before sending the request. Tokio timers use monotonic
 // time, which stops during suspend on Android and Linux.
-fn boottime_now() -> Duration {
+fn boottime_now() -> Option<Duration> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: clock_gettime initializes the writable timespec only on success.
+        let ts = unsafe {
+            if libc::clock_gettime(libc::CLOCK_BOOTTIME, ts.as_mut_ptr()) != 0 {
+                return None;
+            }
+            ts.assume_init()
         };
-        // SAFETY: ts is a writable timespec and only read on success.
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
-            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
-        }
+        Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        Some(ORIGIN.get_or_init(Instant::now).elapsed())
+    }
 }
 
 #[derive(Clone, Copy)]
 struct LeaseClock {
     instant: Instant,
-    boot: Duration,
+    boot: Option<Duration>,
 }
 
 impl LeaseClock {
@@ -155,7 +162,7 @@ impl LeaseClock {
         let ttl = Duration::from_secs(seconds);
         Lease {
             until: self.instant + ttl,
-            boot_until: self.boot + ttl,
+            boot_until: self.boot.map(|boot| boot + ttl),
         }
     }
 }
@@ -163,16 +170,25 @@ impl LeaseClock {
 #[derive(Clone, Copy)]
 struct Lease {
     until: Instant,
-    boot_until: Duration,
+    boot_until: Option<Duration>,
 }
 impl Lease {
     fn valid_at(self, now: LeaseClock) -> bool {
-        now.instant < self.until && now.boot < self.boot_until
+        now.instant < self.until
+            && now
+                .boot
+                .zip(self.boot_until)
+                .is_some_and(|(now, end)| now < end)
     }
 
     fn wake_at(self, now: LeaseClock) -> Instant {
-        self.until
-            .min(now.instant + self.boot_until.saturating_sub(now.boot))
+        self.until.min(
+            now.instant
+                + self
+                    .boot_until
+                    .zip(now.boot)
+                    .map_or(Duration::ZERO, |(end, now)| end.saturating_sub(now)),
+        )
     }
 
     fn valid(self) -> bool {
@@ -180,11 +196,68 @@ impl Lease {
     }
 }
 
+// A gate belongs to one uninterrupted authorization. Revocation and the
+// synchronous MoQ write share the lock so a completed revoke fences all writes.
+pub(crate) struct AuthGate {
+    active: AtomicBool,
+    lease: Mutex<Lease>,
+    #[cfg(test)]
+    clock: Option<LeaseClock>,
+}
+
+impl AuthGate {
+    fn new(lease: Lease) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            lease: Mutex::new(lease),
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    fn revoke(&self) {
+        let _guard = self.lease.lock().unwrap();
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn renew(&self, next: Lease) -> bool {
+        let mut lease = self.lease.lock().unwrap();
+        if !self.active.load(Ordering::Acquire) || !lease.valid() {
+            self.active.store(false, Ordering::Release);
+            return false;
+        }
+        *lease = next;
+        true
+    }
+
+    pub(crate) fn authorized<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let lease = self.lease.lock().unwrap();
+        #[cfg(test)]
+        let now = self.clock.unwrap_or_else(LeaseClock::now);
+        #[cfg(not(test))]
+        let now = LeaseClock::now();
+        if !self.active.load(Ordering::Acquire) || !lease.valid_at(now) {
+            self.active.store(false, Ordering::Release);
+            return None;
+        }
+        Some(write())
+    }
+
+    fn valid(&self) -> bool {
+        self.authorized(|| ()).is_some()
+    }
+}
+
 struct Authorization {
     endpoint: String,
     identity: String,
-    lease: Lease,
+    gate: Arc<AuthGate>,
     generation: u64,
+}
+impl Drop for Authorization {
+    fn drop(&mut self) {
+        self.gate.revoke();
+    }
 }
 type Roster = Arc<Mutex<HashMap<String, Authorization>>>;
 struct Slot {
@@ -203,7 +276,9 @@ impl Slot {
     }
     fn connected(&mut self, call: Call, muted: bool) {
         self.attempts = 0; // Consecutive failures, not lifetime connections.
-        call.handle.set_muted(muted);
+        if !call.apply_room_mute(muted) {
+            return;
+        }
         self.call = Some(call);
     }
 }
@@ -215,12 +290,26 @@ impl Drop for Slot {
     }
 }
 
+struct DisconnectGuard(StatusCallback);
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)(VoiceStatus::Error(
+                "Voice stopped unexpectedly. Please rejoin.".into(),
+            ));
+        }
+        (self.0)(VoiceStatus::Disconnected);
+    }
+}
+
 fn run_worker(
-    runtime: std::io::Result<tokio::runtime::Runtime>,
-    status: StatusCallback,
+    build: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime>,
+    disconnect: DisconnectGuard,
     room: impl Future<Output = Result<()>>,
 ) {
-    match &runtime {
+    let status = &disconnect.0;
+    match build() {
         Ok(runtime) => {
             status(VoiceStatus::Connecting);
             if runtime.block_on(room).is_err() {
@@ -232,7 +321,6 @@ fn run_worker(
         }
         Err(_) => status(VoiceStatus::Error("Cannot start voice runtime".into())),
     }
-    status(VoiceStatus::Disconnected);
 }
 
 pub fn spawn(
@@ -251,13 +339,15 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("walkie-p2p-room".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build();
+            let disconnect = DisconnectGuard(status.clone());
             run_worker(
-                runtime,
-                status.clone(),
+                || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                },
+                disconnect,
                 run(
                     config, base, pcm_rx, muted_rx, stop_rx, changes, pcm, status,
                 ),
@@ -545,30 +635,35 @@ fn apply_snapshot(
         if !peer_lease.valid() {
             continue;
         }
-        let generation = roster
-            .lock()
-            .unwrap()
-            .get(&remote.session_id)
-            .filter(|auth| {
+        next.insert(remote.session_id.clone(), peer_lease);
+    }
+    // Validate the entire snapshot before renewing any live gate. Dropping
+    // removed entries revokes even calls still queued in the pair JoinSet.
+    {
+        let mut guard = roster.lock().unwrap();
+        guard.retain(|id, _| next.contains_key(id));
+        for remote in &snapshot.peers {
+            let Some(&lease) = next.get(&remote.session_id) else {
+                continue;
+            };
+            if guard.get(&remote.session_id).is_some_and(|auth| {
                 auth.endpoint == remote.endpoint_id
                     && auth.identity == remote.identity
-                    && auth.lease.valid()
-            })
-            .map(|auth| auth.generation)
-            .unwrap_or_else(next_generation);
-        next.insert(
-            remote.session_id.clone(),
-            Authorization {
-                endpoint: remote.endpoint_id.clone(),
-                identity: remote.identity.clone(),
-                lease: peer_lease,
-                generation,
-            },
-        );
+                    && auth.gate.renew(lease)
+            }) {
+                continue;
+            }
+            guard.insert(
+                remote.session_id.clone(),
+                Authorization {
+                    endpoint: remote.endpoint_id.clone(),
+                    identity: remote.identity.clone(),
+                    gate: Arc::new(AuthGate::new(lease)),
+                    generation: next_generation(),
+                },
+            );
+        }
     }
-    // Atomic authorization replacement precedes dropping transports. Callbacks
-    // hold this same lock, so an already-removed peer cannot deliver new PCM.
-    *roster.lock().unwrap() = next;
     slots.retain(|id, slot| {
         let keep = roster.lock().unwrap().get(id).is_some_and(|auth| {
             auth.generation == slot.generation
@@ -608,12 +703,11 @@ fn apply_snapshot(
                 // Invalidate even a successful result already queued in the
                 // JoinSet. Keep the handle until join confirms deregistration.
                 slot.generation = next_generation();
-                roster
-                    .lock()
-                    .unwrap()
-                    .get_mut(&remote.session_id)
-                    .unwrap()
-                    .generation = slot.generation;
+                let mut guard = roster.lock().unwrap();
+                let auth = guard.get_mut(&remote.session_id).unwrap();
+                auth.gate.revoke();
+                auth.gate = Arc::new(AuthGate::new(next[&remote.session_id]));
+                auth.generation = slot.generation;
                 task.abort();
             }
             slot.reset();
@@ -658,17 +752,19 @@ fn schedule(
             pcm.clone(),
             status.clone(),
         );
+        let gate = roster.lock().unwrap()[&id].gate.clone();
         slot.pending = Some(tasks.spawn(async move {
             let (pcm_roster, pcm_id) = (roster.clone(), id.clone());
             let status_id = id.clone();
             let result = peer
-                .pair(
+                .pair_authorized(
                     remote_offer,
+                    Some(gate),
                     move |_, samples| {
                         let guard = pcm_roster.lock().unwrap();
                         if let Some(auth) = guard
                             .get(&pcm_id)
-                            .filter(|auth| auth.generation == expected && auth.lease.valid())
+                            .filter(|auth| auth.generation == expected && auth.gate.valid())
                         {
                             pcm(auth.identity.clone(), samples);
                         }
@@ -677,7 +773,7 @@ fn schedule(
                         let guard = roster.lock().unwrap();
                         if let Some(auth) = guard
                             .get(&status_id)
-                            .filter(|auth| auth.generation == expected && auth.lease.valid())
+                            .filter(|auth| auth.generation == expected && auth.gate.valid())
                         {
                             match event {
                                 VoiceStatus::PeerJoined(_) => {
@@ -747,6 +843,21 @@ fn suspend(roster: &Roster, slots: &mut HashMap<String, Slot>, status: &StatusCa
     roster.lock().unwrap().clear();
     for (_, slot) in slots.drain() {
         status(VoiceStatus::PeerLeft(slot.remote.identity.clone()));
+    }
+}
+
+fn interrupt_media(
+    roster: &Roster,
+    slots: &mut HashMap<String, Slot>,
+    status: &StatusCallback,
+    interrupted: &mut bool,
+) {
+    suspend(roster, slots, status);
+    if !*interrupted {
+        *interrupted = true;
+        status(VoiceStatus::Error(
+            "Voice interrupted. Reconnecting…".into(),
+        ));
     }
 }
 
@@ -860,6 +971,8 @@ async fn run(
         ensure!(hex(&joined.session_id, 32), "invalid session id");
         session = joined.session_id.clone();
         let mut lease = apply_snapshot(&allowed, joined, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
+        pcm.borrow_and_update();
+        let mut interrupted = false;
         let mut withdrawal = WithdrawalState::default();
         status(VoiceStatus::Connected);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -871,8 +984,9 @@ async fn run(
             {
                 let mut guard = roster.lock().unwrap();
                 guard.retain(|_, auth| {
-                    if !auth.lease.valid_at(now) { return false; }
-                    next_expiry = next_expiry.min(auth.lease.wake_at(now));
+                    let lease = *auth.gate.lease.lock().unwrap();
+                    if !auth.gate.active.load(Ordering::Acquire) || !lease.valid_at(now) { return false; }
+                    next_expiry = next_expiry.min(lease.wake_at(now));
                     true
                 });
             }
@@ -904,15 +1018,17 @@ async fn run(
                     }
                     match withdrawal.next_action(local.is_empty()) {
                         PollAction::Skip => {
-                            suspend(&roster, &mut slots, &status);
+                            interrupt_media(&roster, &mut slots, &status, &mut interrupted);
                             pairs.abort_all();
+                            pcm.borrow_and_update();
                             continue;
                         }
                         PollAction::Withdraw => {
                             // Clear stale relay/address offers on the server without
                             // extending the lease until a usable route returns.
-                            suspend(&roster, &mut slots, &status);
+                            interrupt_media(&roster, &mut slots, &status, &mut interrupted);
                             pairs.abort_all();
+                            pcm.borrow_and_update();
                             let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
                             let body = PollWithdraw { session_id: session.clone(), withdraw: true };
                             polls.spawn(async move {
@@ -947,13 +1063,18 @@ async fn run(
                                 &allowed, snapshot, &session, &config.channel_id, started,
                                 &roster, &mut slots, &status
                             )?;
+                            if interrupted {
+                                interrupted = false;
+                                pcm.borrow_and_update();
+                                status(VoiceStatus::Connected);
+                            }
                         }
                         Err(error) if transient(&error) => {
                             if is_withdraw {
                                 withdrawal.finish_withdraw(false);
                             }
                             log::warn!("voice signaling unavailable, suspending media");
-                            suspend(&roster, &mut slots, &status);
+                            interrupt_media(&roster, &mut slots, &status, &mut interrupted);
                             pairs.abort_all();
                             pcm.borrow_and_update();
                         }
@@ -963,6 +1084,7 @@ async fn run(
                 Some(result) = pairs.join_next_with_id(), if !pairs.is_empty() => {
                     // Release the watch read guard before callbacks take client locks.
                     let value = *muted.borrow();
+                    pcm.borrow_and_update();
                     finish_pair(&mut slots, result, value, &status);
                 },
                 changed = muted.changed() => {
@@ -972,7 +1094,7 @@ async fn run(
                     pcm.borrow_and_update();
                     let guard = roster.lock().unwrap();
                     for (id, slot) in &slots {
-                        if guard.get(id).is_some_and(|auth| auth.lease.valid()) && let Some(call) = &slot.call {
+                        if guard.get(id).is_some_and(|auth| auth.gate.valid()) && let Some(call) = &slot.call {
                             call.handle.set_muted(value);
                         }
                     }
@@ -985,7 +1107,7 @@ async fn run(
                     if transmitting && let Some(frame) = frame {
                         let guard = roster.lock().unwrap();
                         for (id, slot) in &slots {
-                            if guard.get(id).is_some_and(|auth| auth.lease.valid()) && let Some(call) = &slot.call {
+                            if guard.get(id).is_some_and(|auth| auth.gate.valid()) && let Some(call) = &slot.call {
                                 let _ = call.handle.pcm.send(Some(frame.clone()));
                             }
                         }
@@ -1031,9 +1153,11 @@ mod tests {
     fn worker_exit_before_runtime_still_disconnects_once() {
         let (tx, rx) = std::sync::mpsc::channel();
         let status: StatusCallback = Arc::new(move |s| tx.send(s).unwrap());
-        run_worker(Err(std::io::Error::other("test")), status, async {
-            panic!("room must not run after runtime startup failure")
-        });
+        run_worker(
+            || Err(std::io::Error::other("test")),
+            DisconnectGuard(status),
+            async { panic!("room must not run after runtime startup failure") },
+        );
         assert_eq!(
             rx.into_iter().collect::<Vec<_>>(),
             vec![
@@ -1044,17 +1168,61 @@ mod tests {
     }
 
     #[test]
+    fn runtime_setup_panic_still_disconnects_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_worker(
+                || panic!("setup failed"),
+                DisconnectGuard(Arc::new(move |s| tx.send(s).unwrap())),
+                async { Ok(()) },
+            );
+        });
+        assert!(thread.join().is_err());
+        assert!(matches!(
+            rx.into_iter().collect::<Vec<_>>().as_slice(),
+            [VoiceStatus::Error(_), VoiceStatus::Disconnected]
+        ));
+    }
+
+    #[tokio::test]
+    async fn queued_pcm_is_discarded_when_suspend_expires_lease() {
+        let start = LeaseClock::now();
+        let mut gate = AuthGate::new(start.deadline(5));
+        let (tx, mut pcm) = watch::channel(None);
+        let mut track = moq_net::Track::new(TRACK).produce();
+        let mut receiver = track.consume();
+        assert!(gate.valid());
+        tx.send(Some(encode(&[123; FRAME_SAMPLES]))).unwrap();
+        // Simulate suspend while the publisher's latest-frame slot is full.
+        gate.clock = Some(LeaseClock {
+            boot: start.boot.map(|v| v + Duration::from_secs(6)),
+            ..start
+        });
+        let frame = pcm.borrow_and_update().clone().unwrap();
+        assert!(crate::p2p::publish(Some(&gate), &mut track, frame).is_err());
+        assert!(!gate.active.load(Ordering::Acquire));
+        track.finish().unwrap();
+        assert_eq!(receiver.read_frame().await.unwrap(), None);
+    }
+
+    #[test]
     fn suspend_expires_peer_then_room_without_monotonic_progress() {
         let start = LeaseClock::now();
         assert!(boottime_now() >= start.boot);
         let peer = start.deadline(5);
         let room = start.deadline(30);
+        let failed = LeaseClock {
+            boot: None,
+            ..start
+        };
+        assert!(!peer.valid_at(failed));
+        assert!(!failed.deadline(5).valid_at(start));
         let mut wake = start;
-        wake.boot += Duration::from_secs(5);
+        *wake.boot.as_mut().unwrap() += Duration::from_secs(5);
         assert!(!peer.valid_at(wake));
         assert!(room.valid_at(wake));
         assert_eq!(room.wake_at(wake), start.instant + Duration::from_secs(25));
-        wake.boot += Duration::from_secs(26);
+        *wake.boot.as_mut().unwrap() += Duration::from_secs(26);
         assert!(!room.valid_at(wake));
         assert!(!room.valid_at(LeaseClock {
             instant: room.until,
@@ -1329,7 +1497,9 @@ mod tests {
         moved.peers[0].addresses = vec!["[::1]:5555".into()];
         apply(moved, &mut slots);
         assert_eq!(slots[&id].attempts, 0);
+        let suspended_gate = roster.lock().unwrap()[&id].gate.clone();
         suspend(&roster, &mut slots, &status);
+        assert!(!suspended_gate.valid());
         assert!(slots.is_empty() && roster.lock().unwrap().is_empty());
         apply(snapshot(), &mut slots);
         assert_ne!(slots[&id].generation, original);
@@ -1388,6 +1558,7 @@ mod tests {
         )
         .unwrap();
         let first = roster.lock().unwrap()[&remote].generation;
+        let original_gate = roster.lock().unwrap()[&remote].gate.clone();
         assert_eq!(slots[&remote].generation, first);
         apply_snapshot(
             &AllowedRelays::default(),
@@ -1401,6 +1572,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roster.lock().unwrap()[&remote].generation, first);
+        assert!(original_gate.valid());
         let mut departed = snapshot();
         departed.peers.clear();
         apply_snapshot(
@@ -1414,6 +1586,7 @@ mod tests {
             &status,
         )
         .unwrap();
+        assert!(!original_gate.valid());
         assert!(roster.lock().unwrap().is_empty());
         assert!(slots.is_empty());
         assert_eq!(
@@ -1469,7 +1642,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            roster.lock().unwrap()[&"b".repeat(32)].lease.until,
+            roster.lock().unwrap()[&"b".repeat(32)]
+                .gate
+                .lease
+                .lock()
+                .unwrap()
+                .until,
             started.instant + Duration::from_secs(5)
         );
         let mut excessive = snapshot();

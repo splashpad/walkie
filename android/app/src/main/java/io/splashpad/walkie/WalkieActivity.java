@@ -39,8 +39,8 @@ public class WalkieActivity extends NativeActivity {
     public void receivePcm(long sessionId, String peer, short[] pcm) {
         engine.receivePcm(sessionId, peer, pcm);
     }
-    public void updateVoiceNotification(long sessionId, String roomName, boolean muted) {
-        engine.updateVoiceNotification(sessionId, roomName, muted);
+    public void updateVoiceNotification(long sessionId, String roomName, boolean muted, int phase) {
+        engine.updateVoiceNotification(sessionId, roomName, muted, phase);
     }
     public boolean copyToClipboard(String text) {
         if (text == null || text.isEmpty()) return false;
@@ -74,6 +74,10 @@ public class WalkieActivity extends NativeActivity {
                                                       int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         for (int i = 0; i < grantResults.length; i++) {
+            if (Manifest.permission.RECORD_AUDIO.equals(permissions[i])
+                    && grantResults[i] == PackageManager.PERMISSION_GRANTED) {
+                engine.onMicGranted();
+            }
             if (Manifest.permission.POST_NOTIFICATIONS.equals(permissions[i])
                     && grantResults[i] == PackageManager.PERMISSION_GRANTED) {
                 engine.refreshNotification();

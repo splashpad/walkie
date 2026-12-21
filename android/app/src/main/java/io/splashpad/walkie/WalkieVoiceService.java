@@ -7,6 +7,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
+import java.util.HashSet;
+import java.util.Set;
+
+import static io.splashpad.walkie.WalkieVoiceEngine.PHASE_CONNECTED;
 
 /** All service state and notification publication are confined to the main looper. */
 public final class WalkieVoiceService extends Service {
@@ -14,11 +18,13 @@ public final class WalkieVoiceService extends Service {
     private static final String ACTION_MUTE = "io.splashpad.walkie.MUTE";
     private static final String ACTION_UNMUTE = "io.splashpad.walkie.UNMUTE";
     private static final String ACTION_LEAVE = "io.splashpad.walkie.LEAVE";
+    private static final String EXTRA_ACTION_TOKEN = "action_token";
     static final String EXTRA_SESSION_ID = "session_id";
     private static final String CHANNEL = "walkie_voice";
     private static final int NOTIFICATION_ID = 1;
     private static final int FLAGS = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
 
+    private final Set<PendingIntent> actions = new HashSet<>();
     private WalkieVoiceEngine engine;
     private long activeSessionId;
     private int lastStartId;
@@ -30,12 +36,19 @@ public final class WalkieVoiceService extends Service {
         engine = WalkieVoiceEngine.get(this);
     }
 
-    private Notification.Action action(long sid, String action, String label) {
+    private void cancelActions() {
+        for (PendingIntent action : actions) action.cancel();
+        actions.clear();
+    }
+
+    private Notification.Action action(long sid, String token, String action, String label) {
         Intent intent = new Intent(this, WalkieVoiceService.class).setAction(action)
-                .setData(Uri.parse("walkie://voice/" + sid + "/" + action))
+                .setData(Uri.parse("walkie://voice/" + sid + "/" + token + "/" + action))
+                .putExtra(EXTRA_ACTION_TOKEN, token)
                 .putExtra(EXTRA_SESSION_ID, sid);
-        Notification.Action.Builder builder = new Notification.Action.Builder(
-                null, label, PendingIntent.getService(this, 0, intent, FLAGS));
+        PendingIntent pending = PendingIntent.getService(this, 0, intent, FLAGS);
+        actions.add(pending);
+        Notification.Action.Builder builder = new Notification.Action.Builder(null, label, pending);
         if (Build.VERSION.SDK_INT >= 31 && ACTION_UNMUTE.equals(action)) {
             builder.setAuthenticationRequired(true);
         }
@@ -57,11 +70,14 @@ public final class WalkieVoiceService extends Service {
                 .setContentIntent(content)
                 .setContentTitle(notice.room == null || notice.room.isEmpty()
                         ? "Walkie voice" : "Walkie · " + notice.room)
-                .setContentText(notice.silenced ? "Connected · Mic paused by system"
-                        : notice.muted ? "Connected · Mic muted" : "Connected · Mic live")
-                .addAction(notice.muted ? action(sid, ACTION_UNMUTE, "Unmute")
-                        : action(sid, ACTION_MUTE, "Mute"))
-                .addAction(action(sid, ACTION_LEAVE, "Leave"));
+                .setContentText(notice.text());
+        if (notice.phase >= PHASE_CONNECTED) {
+            builder.addAction(notice.muted ? action(sid, notice.actionToken, ACTION_UNMUTE, "Unmute")
+                    : action(sid, notice.actionToken, ACTION_MUTE, "Mute"));
+        }
+        if (notice.actionToken != null) {
+            builder.addAction(action(sid, notice.actionToken, ACTION_LEAVE, "Leave"));
+        }
         if (Build.VERSION.SDK_INT >= 31) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
@@ -87,6 +103,10 @@ public final class WalkieVoiceService extends Service {
         Notification notification = notification(sid, engine.notice(sid));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            if ((getForegroundServiceType() & ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) == 0) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                throw new SecurityException("Microphone FGS type not active");
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
@@ -104,11 +124,14 @@ public final class WalkieVoiceService extends Service {
         }
         String action = intent.getAction();
         long sid = intent.getLongExtra(EXTRA_SESSION_ID, 0);
+        String token = intent.getStringExtra(EXTRA_ACTION_TOKEN);
         if (ACTION_START.equals(action)) {
+            cancelActions();
             try {
                 promoteToForeground(sid);
             } catch (RuntimeException e) {
                 Log.w("Walkie", "Microphone service promotion denied", e);
+                cancelActions();
                 engine.onServiceStartFailed(sid);
                 stopSelfResult(startId);
                 return START_NOT_STICKY;
@@ -116,9 +139,13 @@ public final class WalkieVoiceService extends Service {
             activeSessionId = sid;
             if (!engine.onServicePromoted(this, sid, startId)) stopIfMatching(sid);
         } else if ((ACTION_MUTE.equals(action) || ACTION_UNMUTE.equals(action))
-                && engine.isAudioRunning(sid)) {
+                && engine.acceptsAction(sid, token, true)) {
+            if (ACTION_UNMUTE.equals(action)) {
+                KeyguardManager km = getSystemService(KeyguardManager.class);
+                if (km != null && km.isDeviceLocked()) return START_NOT_STICKY;
+            }
             WalkieActivity.onSetMicMuted(sid, ACTION_MUTE.equals(action));
-        } else if (ACTION_LEAVE.equals(action) && engine.matches(sid)) {
+        } else if (ACTION_LEAVE.equals(action) && engine.acceptsAction(sid, token, false)) {
             engine.leaveFromNotification(sid);
             stopIfMatching(sid);
         } else if (!isPromotedForActive()) {
@@ -130,6 +157,7 @@ public final class WalkieVoiceService extends Service {
     void stopIfMatching(long sid) {
         if (activeSessionId != sid) return;
         activeSessionId = 0;
+        cancelActions();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelfResult(lastStartId);
     }
@@ -139,6 +167,7 @@ public final class WalkieVoiceService extends Service {
         if (sid != 0) {
             engine.leaveFromTaskRemoved(sid);
             activeSessionId = 0;
+            cancelActions();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
@@ -147,6 +176,7 @@ public final class WalkieVoiceService extends Service {
     @Override public void onDestroy() {
         long sid = activeSessionId;
         activeSessionId = 0;
+        cancelActions();
         if (sid != 0 && engine.matches(sid)) engine.onServiceDestroyed(sid);
         super.onDestroy();
     }

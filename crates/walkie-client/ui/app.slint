@@ -448,6 +448,7 @@ export component AppWindow inherits Window {
     in-out property <[MemberRow]> members;
     in-out property <[ChatMessage]> messages;
     in-out property <[VoiceParticipant]> participants;
+    in-out property <bool> joining-voice: false;
     in-out property <bool> in-voice: false;
     in-out property <bool> mic-on: false;
     in-out property <string> voice-status: "Microphone starts muted.";
@@ -2785,7 +2786,7 @@ export component AppWindow inherits Window {
                             height: 50px;
                             radius: 25px;
                             text-size: 15px;
-                            label: "Join voice";
+                            label: root.joining-voice ? "Cancel join" : "Join voice";
                             active: true;
                             clicked => { root.toggle-voice(); }
                         }

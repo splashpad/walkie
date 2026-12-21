@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -28,18 +28,16 @@ mod platform {
     pub fn stop_audio(_: u64, _: u64) {}
     pub fn cancel_voice(_: u64) {}
     pub fn shutdown_voice(_: u64) {}
-    pub fn install_voice(
-        _: u64,
-        _: u64,
-        _: String,
-        _: Option<walkie_voice::VoiceHandle>,
-        _: Arc<AtomicBool>,
-    ) -> bool {
+    pub fn prepare_voice(_: &WorkerUi, _: u64, _: u64, _: &str, _: Arc<AtomicBool>) -> bool {
+        true
+    }
+    pub fn install_voice(_: u64, _: u64, _: walkie_voice::VoiceHandle) -> bool {
         false
     }
+    pub fn voice_status(_: u64, _: &walkie_voice::VoiceStatus) {}
     pub fn play_pcm(_: u64, _: String, _: Vec<i16>) {}
     pub fn update_voice_room_name(_: u64, _: u64, _: &str) {}
-    pub fn set_mic_muted(_: Option<u64>, _: bool) -> Option<(u64, bool)> {
+    pub fn set_mic_muted(_: u64, _: bool) -> Option<(u64, bool)> {
         None
     }
     pub fn copy_to_clipboard(_: u64, text: &str) -> bool {
@@ -47,6 +45,7 @@ mod platform {
     }
 }
 
+static VOICE_LIFECYCLE: OnceLock<walkie_voice::p2p_room::RoomLifecycle> = OnceLock::new();
 static NEXT_LIFETIME_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_VOICE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static FOREGROUND: AtomicBool = AtomicBool::new(!cfg!(target_os = "android"));
@@ -62,16 +61,55 @@ fn is_foreground() -> bool {
 struct Lifetime {
     id: u64,
     shutdown_flag: Arc<AtomicBool>,
+    // Odd generations own one pending or installed join. Even means idle.
+    join_generation: Arc<AtomicU64>,
 }
 impl Lifetime {
     fn new() -> Self {
         Self {
             id: NEXT_LIFETIME_ID.fetch_add(1, Ordering::Relaxed),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            join_generation: Arc::default(),
         }
     }
     fn stopped(&self) -> bool {
-        self.shutdown_flag.load(Ordering::Relaxed)
+        self.shutdown_flag.load(Ordering::Acquire)
+    }
+    fn stop(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.cancel_join();
+    }
+    fn request_join(&self) -> Option<u64> {
+        if self.stopped() {
+            return None;
+        }
+        self.join_generation
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n % 2 == 0).then_some(n + 1)
+            })
+            .ok()
+            .map(|n| n + 1)
+    }
+    fn cancel_join(&self) {
+        self.join_generation
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n + 2 - n % 2))
+            .unwrap();
+    }
+    fn finish_join(&self, generation: u64) {
+        let _ = self.join_generation.compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    fn owns_join(&self, generation: u64) -> bool {
+        !self.stopped()
+            && generation % 2 == 1
+            && self.join_generation.load(Ordering::Acquire) == generation
+    }
+    fn can_join(&self, generation: u64, requested: &str, current: &str) -> bool {
+        requested == current && self.owns_join(generation)
     }
 }
 
@@ -79,6 +117,7 @@ impl Lifetime {
 enum AudioStartStatus {
     Ok,
     PermissionRequested,
+    PermissionDeniedPermanently,
     NotForeground,
     FgsDenied,
     AudioFailed,
@@ -92,6 +131,7 @@ impl AudioStartStatus {
             2 => Self::NotForeground,
             3 => Self::FgsDenied,
             5 => Self::Cancelled,
+            6 => Self::PermissionDeniedPermanently,
             _ => Self::AudioFailed,
         }
     }
@@ -99,6 +139,7 @@ impl AudioStartStatus {
         Some(match self {
             Self::Ok => return None,
             Self::PermissionRequested => "Allow microphone access, then tap Join voice again.",
+            Self::PermissionDeniedPermanently => "Microphone access is disabled. Enable Microphone for Walkie in Android Settings, then tap Join voice again.",
             Self::NotForeground => "Open Walkie and tap Join voice again.",
             Self::FgsDenied => {
                 "Android couldn't start the voice service. Reopen Walkie and try again."
@@ -193,11 +234,11 @@ pub(crate) struct State {
 }
 
 enum Command {
-    Join(String, String, String),
-    ParentSignIn(String, String),
+    Join(u64, String, String, String),
+    ParentSignIn(u64, String, String),
     Send(String, String),
     Channel(String),
-    Logout,
+    Logout(u64),
     LoadAdminState,
     Invite,
     RevokeInvite(String),
@@ -207,17 +248,19 @@ enum Command {
     Revoke(String),
     DeleteMessage(String),
     FilterAdminMessages(String),
-    Voice(bool),
+    JoinVoice {
+        join_gen: u64,
+        channel_id: String,
+    },
     RestorePending,
     DiscardPending,
     VoiceEvent(u64, walkie_voice::VoiceStatus),
-    #[cfg(target_os = "android")]
     LeaveVoice(u64),
     #[cfg(target_os = "android")]
     AudioLost(u64),
-    SyncVoiceUi,
     Shutdown,
 }
+#[derive(Clone)]
 struct WorkerUi {
     window: slint::Weak<AppWindow>,
     lifetime: Lifetime,
@@ -450,13 +493,46 @@ fn valid_server(value: &str) -> Result<String, String> {
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
-// Serialize file replacement and the next worker's initial reads. An HTTP
-// response from a stopped lifetime must never overwrite the new credentials.
+// Reserve credential ownership at the user's action, before any queued HTTP.
+// A consumed invite outlives its Activity. Replacing the file and advancing
+// the epoch share a lock, so a late response cannot undo a later sign-out.
+static CREDENTIAL_EPOCH: Mutex<u64> = Mutex::new(0);
+fn next_credential_epoch() -> u64 {
+    let mut epoch = CREDENTIAL_EPOCH.lock().unwrap();
+    *epoch += 1;
+    *epoch
+}
+fn save_credentials(epoch: u64, path: &PathBuf, session: &Session) -> Result<(), String> {
+    let owner = CREDENTIAL_EPOCH.lock().unwrap();
+    if epoch != *owner {
+        return Err("Sign-in superseded.".into());
+    }
+    write_state(None, path, session)
+}
+// The credential commit is independent of the Activity. Only subsequent
+// UI and cache updates are scoped to the Activity that made the request.
+fn complete_enrollment(
+    lifetime: &Lifetime,
+    epoch: u64,
+    path: &PathBuf,
+    session: &Session,
+) -> Result<bool, ApiError> {
+    save_credentials(epoch, path, session).map_err(ApiError::client)?;
+    Ok(!lifetime.stopped())
+}
+
 static FILE_IO: Mutex<()> = Mutex::new(());
 fn save(lifetime: &Lifetime, path: &PathBuf, value: &impl Serialize) -> Result<(), String> {
+    write_state(Some(lifetime), path, value)
+}
+fn write_state(
+    lifetime: Option<&Lifetime>,
+    path: &PathBuf,
+    value: &impl Serialize,
+) -> Result<(), String> {
     use std::io::Write;
     let _guard = FILE_IO.lock().unwrap();
-    if lifetime.stopped() {
+    if lifetime.is_some_and(Lifetime::stopped) {
         return Err("Walkie closed".into());
     }
     let temp = path.with_extension("tmp");
@@ -474,7 +550,7 @@ fn save(lifetime: &Lifetime, path: &PathBuf, value: &impl Serialize) -> Result<(
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| "Could not save device state")?;
-    if lifetime.stopped() {
+    if lifetime.is_some_and(Lifetime::stopped) {
         let _ = std::fs::remove_file(temp);
         return Err("Walkie closed".into());
     }
@@ -486,6 +562,15 @@ fn load<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
         .ok()
         .and_then(|s| serde_json::from_slice(&s).ok())
         .unwrap_or_default()
+}
+
+fn cancel_voice(lifetime: &Lifetime, w: &AppWindow) {
+    lifetime.cancel_join();
+    platform::cancel_voice(lifetime.id);
+    w.set_joining_voice(false);
+    w.set_in_voice(false);
+    w.set_mic_on(false);
+    w.set_voice_status(MUTED_START.into());
 }
 
 pub fn run(data_dir: PathBuf) {
@@ -503,11 +588,20 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     let mic = Arc::new(AtomicBool::new(false));
     let t = tx.clone();
     app.on_join(move |s, n, i| {
-        let _ = t.send(Command::Join(s.into(), n.into(), i.into()));
+        let _ = t.send(Command::Join(
+            next_credential_epoch(),
+            s.into(),
+            n.into(),
+            i.into(),
+        ));
     });
     let t = tx.clone();
     app.on_parent_sign_in(move |s, token| {
-        let _ = t.send(Command::ParentSignIn(s.into(), token.into()));
+        let _ = t.send(Command::ParentSignIn(
+            next_credential_epoch(),
+            s.into(),
+            token.into(),
+        ));
     });
     let t = tx.clone();
     let ui = app.as_weak();
@@ -529,21 +623,24 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     });
     let t = tx.clone();
     let ui = app.as_weak();
+    let selection = lifetime.clone();
     app.on_select_channel(move |channel| {
         if let Some(w) = ui.upgrade() {
             if w.get_channel() != channel {
-                platform::cancel_voice(lifetime_id);
-                w.set_in_voice(false);
-                w.set_mic_on(false);
+                cancel_voice(&selection, &w);
             }
             w.set_channel(channel.clone());
         }
         let _ = t.send(Command::Channel(channel.into()));
     });
     let t = tx.clone();
+    let logout = lifetime.clone();
+    let ui = app.as_weak();
     app.on_sign_out(move || {
-        platform::cancel_voice(lifetime_id);
-        let _ = t.send(Command::Logout);
+        if let Some(w) = ui.upgrade() {
+            cancel_voice(&logout, &w);
+        }
+        let _ = t.send(Command::Logout(next_credential_epoch()));
     });
     let t = tx.clone();
     let ui = app.as_weak();
@@ -623,25 +720,35 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     });
     let t = tx.clone();
     let ui = app.as_weak();
+    let room = RoomState::default();
+    let voice_room = room.clone();
+    let joins = lifetime.clone();
     app.on_toggle_voice(move || {
         if let Some(w) = ui.upgrade() {
-            let join = !w.get_in_voice();
-            if !join {
-                platform::cancel_voice(lifetime_id);
-                w.set_in_voice(false);
-                w.set_mic_on(false);
+            if w.get_in_voice() || w.get_joining_voice() {
+                let sid = voice_room.lock().unwrap().generation;
+                cancel_voice(&joins, &w);
+                let _ = t.send(Command::LeaveVoice(sid));
+            } else if let Some(join_gen) = joins.request_join() {
+                w.set_joining_voice(true);
+                w.set_voice_status("Starting voice…".into());
+                let _ = t.send(Command::JoinVoice {
+                    join_gen,
+                    channel_id: w.get_channel().into(),
+                });
             }
-            let _ = t.send(Command::Voice(join));
         }
     });
-    let room = RoomState::default();
+    let toggle_mic = mic.clone();
     let mic_room = room.clone();
     let ui = app.as_weak();
     app.on_toggle_mic(move || {
         if let Some(w) = ui.upgrade() {
             if w.get_in_voice() {
                 let sid = mic_room.lock().unwrap().generation;
-                if let Some((_, enabled)) = platform::set_mic_muted(Some(sid), w.get_mic_on()) {
+                if let Some((_, enabled)) =
+                    platform::set_mic_muted(sid, toggle_mic.load(Ordering::Acquire))
+                {
                     w.set_mic_on(enabled);
                 }
             }
@@ -659,10 +766,9 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
                 if !is_foreground() || !w.get_in_voice() {
                     return;
                 }
-                let rows = tick_room
-                    .lock()
-                    .unwrap()
-                    .rows(tick_mic.load(Ordering::Relaxed));
+                let enabled = tick_mic.load(Ordering::Acquire);
+                w.set_mic_on(enabled);
+                let rows = tick_room.lock().unwrap().rows(enabled);
                 w.set_participants(ModelRc::new(VecModel::from(rows)));
             }
         },
@@ -674,8 +780,9 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     let worker_tx = tx.clone();
     std::thread::spawn(move || worker(data_dir, ui, rx, worker_tx, mic, room));
     let result = app.run();
+    lifetime.cancel_join();
     platform::cancel_voice(lifetime_id);
-    lifetime.shutdown_flag.store(true, Ordering::Relaxed);
+    lifetime.stop();
     let _ = tx.send(Command::Shutdown);
     #[cfg(target_os = "android")]
     android::clear_host(lifetime_id);
@@ -686,6 +793,7 @@ const MUTED_START: &str = "Microphone starts muted.";
 const ROOM_GONE: &str = "This room is no longer available.";
 
 struct WorkerVoice {
+    join_gen: u64,
     voice_session_id: u64,
     voice_status_text: String,
     handle: Option<walkie_voice::VoiceHandle>,
@@ -697,6 +805,7 @@ impl WorkerVoice {
     fn new(mic: Arc<AtomicBool>, room: RoomState) -> Self {
         Self {
             voice_session_id: 0,
+            join_gen: 0,
             voice_status_text: MUTED_START.into(),
             handle: None,
             mic,
@@ -718,11 +827,22 @@ impl WorkerVoice {
 
     fn sync(&self, ui: &WorkerUi) {
         let sid = self.voice_session_id;
+        let lifetime = ui.lifetime.clone();
+        let generation = lifetime.join_generation.load(Ordering::Acquire);
+        if (sid != 0 && generation != self.join_gen) || (sid == 0 && generation % 2 == 1) {
+            return;
+        }
         let status = self.voice_status_text.clone();
         let mic = self.mic.clone();
         let room = self.room.clone();
         update(ui, move |w| {
-            let joined = sid != 0 && room.lock().unwrap().generation == sid;
+            if lifetime.join_generation.load(Ordering::Acquire) != generation
+                || room.lock().unwrap().generation != sid
+            {
+                return;
+            }
+            let joined = sid != 0;
+            w.set_joining_voice(false);
             w.set_in_voice(joined);
             w.set_mic_on(joined && mic.load(Ordering::Relaxed));
             w.set_voice_status(status.into());
@@ -745,12 +865,13 @@ impl WorkerVoice {
 }
 
 fn teardown_voice(ui: &WorkerUi, voice: &mut WorkerVoice, message: &str) {
+    if voice.join_gen != 0 {
+        ui.lifetime.finish_join(std::mem::take(&mut voice.join_gen));
+    }
     let sid = voice.reset(message);
     if sid != 0 {
         platform::shutdown_voice(sid);
-        if !ui.lifetime.stopped() {
-            platform::stop_audio(ui.lifetime.id, sid);
-        }
+        platform::stop_audio(ui.lifetime.id, sid);
     }
     voice.sync(ui);
 }
@@ -827,7 +948,7 @@ fn worker(
     let mut last_poll = Instant::now() - Duration::from_secs(10);
     let lifetime_id = ui.lifetime.id;
     let mut voice = WorkerVoice::new(mic.clone(), room.clone());
-    let voice_lifecycle = walkie_voice::p2p_room::RoomLifecycle::default();
+    let voice_lifecycle = VOICE_LIFECYCLE.get_or_init(Default::default);
     if !session.token.is_empty() {
         let server = session.server.clone();
         update(&ui, move |w| {
@@ -837,7 +958,7 @@ fn worker(
         });
         render(&ui, &state, &mut channel);
     }
-    let _ = tx.send(Command::SyncVoiceUi);
+    voice.sync(&ui);
     loop {
         if ui.lifetime.stopped() {
             teardown_voice(&ui, &mut voice, MUTED_START);
@@ -854,7 +975,12 @@ fn worker(
                 teardown_voice(&ui, &mut voice, MUTED_START);
                 break;
             }
-            Ok(Command::Join(server, name, invite)) => {
+            Ok(Command::Join(epoch, ..) | Command::ParentSignIn(epoch, ..))
+                if epoch != *CREDENTIAL_EPOCH.lock().unwrap() =>
+            {
+                continue
+            }
+            Ok(Command::Join(epoch, server, name, invite)) => {
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
                     let server = valid_server(&server).map_err(ApiError::client)?;
@@ -883,6 +1009,9 @@ fn worker(
                             .ok_or_else(|| ApiError::client("Missing session"))?
                             .into(),
                     };
+                    if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
+                        return Ok(());
+                    }
                     // Adopt the consumed invitation immediately, even if the next fetch fails.
                     session = new_session.clone();
                     state = State {
@@ -897,7 +1026,6 @@ fn worker(
                         w.set_parent_token("".into());
                     });
                     render(&ui, &state, &mut channel);
-                    save(&ui.lifetime, &session_path, &new_session).map_err(ApiError::client)?;
                     let value = api(&client, &new_session, "/api/state", None)?;
                     let new_state: State = serde_json::from_value(value)
                         .map_err(|_| ApiError::client("Unexpected server state"))?;
@@ -918,11 +1046,13 @@ fn worker(
                 }
                 update(&ui, |w| w.set_busy(false));
             }
-            Ok(Command::ParentSignIn(server, token)) => {
+            Ok(Command::ParentSignIn(epoch, server, token)) => {
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
                     let (new_session, new_state) = admin::sign_in_parent(&client, &server, &token)?;
-                    save(&ui.lifetime, &session_path, &new_session).map_err(ApiError::client)?;
+                    if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
+                        return Ok(());
+                    }
                     session = new_session;
                     state = new_state;
                     admin_state =
@@ -1035,10 +1165,10 @@ fn worker(
                 channel = ch;
                 render(&ui, &state, &mut channel);
             }
-            Ok(Command::Logout) => {
+            Ok(Command::Logout(epoch)) => {
                 teardown_voice(&ui, &mut voice, MUTED_START);
                 // Atomically erase credentials before reporting a successful sign-out.
-                if let Err(e) = save(&ui.lifetime, &session_path, &Session::default()) {
+                if let Err(e) = save_credentials(epoch, &session_path, &Session::default()) {
                     status(
                         &ui,
                         format!("Couldn't clear this device: {e}. Try sign out again."),
@@ -1387,8 +1517,6 @@ fn worker(
                 admin_message_channel = channel_id;
                 render_admin(&ui, &admin_state, &mut admin_message_channel);
             }
-            Ok(Command::Voice(false)) => teardown_voice(&ui, &mut voice, "Voice disconnected."),
-            #[cfg(target_os = "android")]
             Ok(Command::LeaveVoice(sid)) => {
                 if voice.matches(sid) {
                     teardown_voice(&ui, &mut voice, "Voice disconnected.");
@@ -1404,21 +1532,37 @@ fn worker(
                     );
                 }
             }
-            Ok(Command::SyncVoiceUi) => voice.sync(&ui),
-            Ok(Command::Voice(true)) => {
-                if voice.handle.is_some() {
+            Ok(Command::JoinVoice {
+                join_gen,
+                channel_id,
+            }) => {
+                let valid = || ui.lifetime.can_join(join_gen, &channel_id, &channel);
+                if !valid() {
+                    ui.lifetime.finish_join(join_gen);
+                    voice.sync(&ui);
                     continue;
                 }
+                // An immediate notification Leave can beat its worker command.
+                if voice.handle.is_some() {
+                    teardown_voice(&ui, &mut voice, MUTED_START);
+                }
+                voice.join_gen = join_gen;
                 let Some(name) = voice_name(&state, &channel) else {
-                    status(&ui, "Choose an available voice room first.");
+                    teardown_voice(&ui, &mut voice, "Choose an available voice room first.");
                     continue;
                 };
                 let sid = voice.begin();
-                if let Some(error) = platform::start_audio(lifetime_id, sid, name).error() {
-                    teardown_voice(&ui, &mut voice, error);
+                if !platform::prepare_voice(&ui, join_gen, sid, name, mic.clone()) || !valid() {
+                    teardown_voice(&ui, &mut voice, MUTED_START);
                     continue;
                 }
-                if ui.lifetime.stopped() {
+                let started = platform::start_audio(lifetime_id, sid, name);
+                if !valid() {
+                    teardown_voice(&ui, &mut voice, MUTED_START);
+                    continue;
+                }
+                if let Some(error) = started.error() {
+                    teardown_voice(&ui, &mut voice, error);
                     continue;
                 }
                 let config = walkie_voice::p2p_room::RoomConfig {
@@ -1445,7 +1589,10 @@ fn worker(
                         }
                         if matches!(event, walkie_voice::VoiceStatus::Disconnected) {
                             platform::shutdown_voice(sid);
+                            lifetime.finish_join(join_gen);
                             platform::stop_audio(lifetime_id, sid);
+                        } else {
+                            platform::voice_status(sid, &event);
                         }
                         event_room.lock().unwrap().event(sid, &event);
                         if !matches!(event, walkie_voice::VoiceStatus::PeerMuted(_, _)) {
@@ -1454,13 +1601,10 @@ fn worker(
                     },
                 ) {
                     Ok(handle) => {
-                        if !platform::install_voice(
-                            lifetime_id,
-                            sid,
-                            name.into(),
-                            Some(handle.clone()),
-                            mic.clone(),
-                        ) {
+                        if !valid()
+                            || !platform::install_voice(lifetime_id, sid, handle.clone())
+                            || !valid()
+                        {
                             handle.shutdown();
                             teardown_voice(
                                 &ui,
@@ -1469,7 +1613,12 @@ fn worker(
                             );
                             continue;
                         }
-                        room.lock().unwrap().handle = Some(handle.clone());
+                        {
+                            let mut live = room.lock().unwrap();
+                            if live.generation == sid {
+                                live.handle = Some(handle.clone());
+                            }
+                        }
                         voice.handle = Some(handle);
                         voice.voice_status_text = "Connecting…".into();
                         voice.sync(&ui);
@@ -1590,7 +1739,13 @@ fn force_sign_out(
     *admin_state = admin::AdminState::default();
     admin_message_channel.clear();
     *pending = None;
-    let _ = save(&ui.lifetime, session_path, session);
+    {
+        let mut epoch = CREDENTIAL_EPOCH.lock().unwrap();
+        if !ui.lifetime.stopped() {
+            *epoch += 1;
+            let _ = write_state(None, session_path, session);
+        }
+    }
     let _ = save(&ui.lifetime, cache_path, state);
     let _ = save(&ui.lifetime, pending_path, pending);
     let reason = reason.to_owned();
@@ -1684,6 +1839,76 @@ mod tests {
     }
 
     #[test]
+    fn queued_join_is_bound_to_channel_generation_and_activity() {
+        let lifetime = Lifetime::new();
+        let (tx, rx) = mpsc::channel();
+        let first = lifetime.request_join().unwrap();
+        tx.send(Command::JoinVoice {
+            join_gen: first,
+            channel_id: "games".into(),
+        })
+        .unwrap();
+        assert!(lifetime.request_join().is_none());
+        assert!(!lifetime.can_join(first, "games", "other"));
+        lifetime.cancel_join();
+        let next = lifetime.request_join().unwrap();
+        let Command::JoinVoice {
+            join_gen,
+            channel_id,
+        } = rx.recv().unwrap()
+        else {
+            panic!()
+        };
+        assert!(!lifetime.can_join(join_gen, &channel_id, "games"));
+        lifetime.finish_join(first);
+        assert!(lifetime.can_join(next, "games", "games"));
+        lifetime.stop();
+        assert!(!lifetime.can_join(next, "games", "games"));
+    }
+
+    #[test]
+    fn enrollment_survives_activity_shutdown_but_logout_and_new_enrollment_win() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("session.json");
+        let lifetime = Lifetime::new();
+        let enrollment = next_credential_epoch();
+        let old = Session {
+            server: "https://example.org".into(),
+            token: "consumed".into(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let worker_lifetime = lifetime.clone();
+        let path = file.clone();
+        let worker = std::thread::spawn(move || {
+            let response = rx.recv().unwrap();
+            complete_enrollment(&worker_lifetime, enrollment, &path, &response)
+        });
+        lifetime.stop();
+        tx.send(old.clone()).unwrap();
+        assert!(!worker.join().unwrap().unwrap());
+        assert_eq!(load::<Session>(&file).token, old.token);
+        let logout = next_credential_epoch();
+        save_credentials(logout, &file, &Session::default()).unwrap();
+        assert!(complete_enrollment(&lifetime, enrollment, &file, &old).is_err());
+        assert!(load::<Session>(&file).token.is_empty());
+        let pending = next_credential_epoch();
+        let newer = next_credential_epoch();
+        save_credentials(
+            newer,
+            &file,
+            &Session {
+                token: "parent".into(),
+                ..old.clone()
+            },
+        )
+        .unwrap();
+        assert!(complete_enrollment(&lifetime, pending, &file, &old).is_err());
+        assert_eq!(load::<Session>(&file).token, "parent");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stopped_worker_cannot_overwrite_replacement_credentials() {
         let previous = Lifetime::new();
         let current = Lifetime::new();
@@ -1706,6 +1931,7 @@ mod tests {
             FgsDenied,
             AudioFailed,
             Cancelled,
+            PermissionDeniedPermanently,
         ];
         for (code, expected) in codes.into_iter().enumerate() {
             let result = AudioStartStatus::from_code(code as i32);

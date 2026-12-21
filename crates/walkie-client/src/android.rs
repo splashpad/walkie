@@ -1,4 +1,4 @@
-use crate::{AudioStartStatus, Command, Lifetime, FOREGROUND};
+use crate::{AudioStartStatus, Command, Lifetime, WorkerUi, FOREGROUND};
 use jni::{
     objects::{GlobalRef, JClass, JObject, JShortArray, JValue},
     sys::{jboolean, jint, jlong},
@@ -8,18 +8,25 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
 };
-use walkie_voice::VoiceHandle;
+use walkie_voice::{VoiceHandle, VoiceStatus};
+
+// Keep in sync with WalkieVoiceEngine. Java owns STARTING until installation.
+const PHASE_CONNECTING: i32 = 1;
+const PHASE_CONNECTED: i32 = 2;
+const PHASE_INTERRUPTED: i32 = 3;
+
 struct Host {
-    lifetime_id: u64,
-    shutdown_flag: Arc<AtomicBool>,
+    lifetime: Lifetime,
     vm: JavaVM,
     activity: GlobalRef,
 }
 struct ActiveVoice {
-    lifetime_id: u64,
+    ui: WorkerUi,
+    join_gen: u64,
+    phase: i32,
     session_id: u64,
     room_name: String,
-    handle: VoiceHandle,
+    handle: Option<VoiceHandle>,
     mic: Arc<AtomicBool>,
 }
 
@@ -39,24 +46,22 @@ fn android_main(app: slint::android::AndroidApp) {
         let mut env = vm.attach_current_thread().expect("JNI attach");
         let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
         let global = env.new_global_ref(&activity).expect("activity reference");
-        let file = env
-            .call_method(&activity, "getFilesDir", "()Ljava/io/File;", &[])
-            .unwrap()
-            .l()
-            .unwrap();
-        let path = env
-            .call_method(file, "getAbsolutePath", "()Ljava/lang/String;", &[])
-            .unwrap()
-            .l()
-            .unwrap();
-        let path = jni::objects::JString::from(path);
-        let string: String = env.get_string(&path).unwrap().into();
-        (global, std::path::PathBuf::from(string))
+        env.with_local_frame(16, |env| -> jni::errors::Result<_> {
+            let file = env
+                .call_method(&activity, "getFilesDir", "()Ljava/io/File;", &[])?
+                .l()?;
+            let path = env
+                .call_method(file, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let path = jni::objects::JString::from(path);
+            let string: String = env.get_string(&path)?.into();
+            Ok((global, std::path::PathBuf::from(string)))
+        })
+        .expect("Walkie files directory")
     };
     let lifetime = Lifetime::new();
     let previous = HOST.lock().unwrap().replace(Arc::new(Host {
-        lifetime_id: lifetime.id,
-        shutdown_flag: lifetime.shutdown_flag.clone(),
+        lifetime: lifetime.clone(),
         vm,
         activity,
     }));
@@ -71,7 +76,7 @@ fn host(id: u64) -> Option<Arc<Host>> {
     HOST.lock()
         .unwrap()
         .as_ref()
-        .filter(|h| h.lifetime_id == id && !h.shutdown_flag.load(Ordering::Relaxed))
+        .filter(|h| h.lifetime.id == id && !h.lifetime.stopped())
         .cloned()
 }
 
@@ -83,10 +88,10 @@ fn with_activity<T>(
 ) -> Option<T> {
     let host = host(id)?;
     let mut env = host.vm.attach_current_thread().ok()?;
-    if host.shutdown_flag.load(Ordering::Relaxed) {
+    if host.lifetime.stopped() {
         return None;
     }
-    let result = call(&mut env, host.activity.as_obj());
+    let result = env.with_local_frame(16, |env| call(env, host.activity.as_obj()));
     if result.is_err() {
         let _ = env.exception_clear();
     }
@@ -115,7 +120,7 @@ pub fn clear_host(lifetime_id: u64) {
     let removed = HOST
         .lock()
         .unwrap()
-        .take_if(|host| host.lifetime_id == lifetime_id);
+        .take_if(|host| host.lifetime.id == lifetime_id);
     COMMAND_TX
         .lock()
         .unwrap()
@@ -124,10 +129,10 @@ pub fn clear_host(lifetime_id: u64) {
 }
 
 fn finish(host: &Host) {
-    host.shutdown_flag.store(true, Ordering::Relaxed);
-    remove_voice(Some(host.lifetime_id), 0);
-    send(Some(host.lifetime_id), Command::Shutdown);
-    clear_host(host.lifetime_id);
+    host.lifetime.stop();
+    remove_voice(Some(host.lifetime.id), 0);
+    send(Some(host.lifetime.id), Command::Shutdown);
+    clear_host(host.lifetime.id);
 }
 
 pub fn start_audio(lifetime_id: u64, session_id: u64, room_name: &str) -> AudioStartStatus {
@@ -164,35 +169,32 @@ pub fn cancel_voice(lifetime_id: u64) {
     stop_audio(lifetime_id, 0);
 }
 
-pub fn install_voice(
-    lifetime_id: u64,
+// Leave is already actionable during service promotion. Register its owner
+// before entering Java so it can cancel even a blocked device setup.
+pub fn prepare_voice(
+    ui: &WorkerUi,
+    join_gen: u64,
     session_id: u64,
-    room_name: String,
-    handle: Option<VoiceHandle>,
+    room_name: &str,
     mic: Arc<AtomicBool>,
 ) -> bool {
-    let Some(handle) = handle else {
-        remove_voice(Some(lifetime_id), session_id);
-        return true;
-    };
-    let Some(owner) = host(lifetime_id) else {
-        handle.shutdown();
+    let mut slot = VOICE.lock().unwrap();
+    if !ui.lifetime.owns_join(join_gen) || slot.is_some() {
         return false;
-    };
-    {
-        let mut slot = VOICE.lock().unwrap();
-        if owner.shutdown_flag.load(Ordering::Relaxed) || slot.is_some() {
-            handle.shutdown();
-            return false;
-        }
-        *slot = Some(ActiveVoice {
-            lifetime_id,
-            session_id,
-            room_name,
-            handle,
-            mic,
-        });
     }
+    *slot = Some(ActiveVoice {
+        ui: ui.clone(),
+        join_gen,
+        phase: PHASE_CONNECTING,
+        session_id,
+        room_name: room_name.into(),
+        handle: None,
+        mic,
+    });
+    true
+}
+
+pub fn install_voice(lifetime_id: u64, session_id: u64, handle: VoiceHandle) -> bool {
     let running = with_activity(lifetime_id, |env, activity| {
         env.call_method(
             activity,
@@ -203,14 +205,21 @@ pub fn install_voice(
         .z()
     });
     if running != Some(true) {
-        remove_voice(Some(lifetime_id), session_id);
         return false;
     }
-    VOICE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|v| v.session_id == session_id)
+    {
+        let mut slot = VOICE.lock().unwrap();
+        let Some(v) = slot.as_mut().filter(|v| {
+            v.session_id == session_id
+                && v.ui.lifetime.id == lifetime_id
+                && v.ui.lifetime.owns_join(v.join_gen)
+        }) else {
+            return false;
+        };
+        v.handle = Some(handle);
+    }
+    refresh_voice_notification(session_id);
+    true
 }
 
 fn remove_voice(lifetime_id: Option<u64>, session_id: u64) {
@@ -219,17 +228,31 @@ fn remove_voice(lifetime_id: Option<u64>, session_id: u64) {
         let Some(v) = slot.as_ref() else {
             return;
         };
-        if lifetime_id.is_some_and(|id| id != v.lifetime_id)
+        if lifetime_id.is_some_and(|id| id != v.ui.lifetime.id)
             || (session_id != 0 && session_id != v.session_id)
         {
             return;
         }
         // The next join in this Activity reuses the mic atomic.
-        v.mic.store(false, Ordering::Relaxed);
+        v.mic.store(false, Ordering::Release);
         slot.take()
     };
     if let Some(v) = removed {
-        v.handle.shutdown();
+        if let Some(handle) = v.handle {
+            handle.shutdown();
+        }
+        v.ui.lifetime.finish_join(v.join_gen);
+        let lifetime = v.ui.lifetime.clone();
+        let ended = v.join_gen + 1;
+        crate::update(&v.ui, move |w| {
+            if lifetime.join_generation.load(Ordering::Acquire) == ended {
+                w.set_joining_voice(false);
+                w.set_in_voice(false);
+                w.set_mic_on(false);
+                w.set_participants(slint::ModelRc::default());
+                w.set_voice_status("Voice disconnected.".into());
+            }
+        });
     }
 }
 
@@ -239,68 +262,117 @@ pub fn shutdown_voice(session_id: u64) {
     }
 }
 
-// A concurrent rename/mute can complete its JNI call first. Recheck the
-// snapshot after publishing so the last writer always reflects current state.
-fn notify(lifetime_id: u64, session_id: u64, mut name: String, mut muted: bool) {
-    loop {
-        let published = with_activity(lifetime_id, |env, activity| {
+pub fn voice_status(session_id: u64, event: &VoiceStatus) {
+    let phase = match event {
+        VoiceStatus::Connected | VoiceStatus::PeerJoined(_) => PHASE_CONNECTED,
+        VoiceStatus::Error(_) => PHASE_INTERRUPTED,
+        _ => return,
+    };
+    {
+        let mut slot = VOICE.lock().unwrap();
+        let Some(v) = slot.as_mut().filter(|v| v.session_id == session_id) else {
+            return;
+        };
+        if v.phase == phase || (phase == PHASE_INTERRUPTED && v.phase == PHASE_CONNECTING) {
+            return;
+        }
+        v.phase = phase;
+    }
+    refresh_voice_notification(session_id);
+}
+
+// Snapshot without holding VOICE across JNI. Repeat if a concurrent change
+// was published first, including a phase transition during installation.
+fn refresh_voice_notification(session_id: u64) {
+    let snapshot = || {
+        let slot = VOICE.lock().unwrap();
+        let v = slot
+            .as_ref()
+            .filter(|v| v.session_id == session_id && v.handle.is_some())?;
+        Some((
+            v.ui.lifetime.id,
+            v.room_name.clone(),
+            !v.mic.load(Ordering::Acquire),
+            v.phase,
+        ))
+    };
+    while let Some((id, name, muted, phase)) = snapshot() {
+        let published = with_activity(id, |env, activity| {
             let room = env.new_string(&name)?;
             env.call_method(
                 activity,
                 "updateVoiceNotification",
-                "(JLjava/lang/String;Z)V",
+                "(JLjava/lang/String;ZI)V",
                 &[
                     JValue::Long(session_id as jlong),
                     JValue::Object(room.as_ref()),
                     JValue::Bool(muted.into()),
+                    JValue::Int(phase),
                 ],
             )?
             .v()
         });
-        if published.is_none() {
-            return;
+        if published.is_none() || snapshot() == Some((id, name, muted, phase)) {
+            break;
         }
-        let slot = VOICE.lock().unwrap();
-        let Some(v) = slot.as_ref().filter(|v| v.session_id == session_id) else {
-            return;
-        };
-        let now_muted = !v.mic.load(Ordering::Relaxed);
-        if name == v.room_name && muted == now_muted {
-            return;
-        }
-        name = v.room_name.clone();
-        muted = now_muted;
     }
 }
 
-pub fn set_mic_muted(session_id: Option<u64>, muted: bool) -> Option<(u64, bool)> {
-    let (lifetime_id, sid, name) = {
+fn sync_voice_ui() {
+    let Some((ui, sid, generation)) = VOICE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|v| (v.ui.clone(), v.session_id, v.join_gen))
+    else {
+        return;
+    };
+    crate::update(&ui, move |w| {
+        let Some(enabled) = VOICE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|v| {
+                v.session_id == sid && v.handle.is_some() && v.ui.lifetime.owns_join(generation)
+            })
+            .map(|v| v.mic.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        w.set_joining_voice(false);
+        w.set_in_voice(true);
+        w.set_mic_on(enabled);
+    });
+}
+
+pub fn set_mic_muted(session_id: u64, muted: bool) -> Option<(u64, bool)> {
+    let sid = {
         let slot = VOICE.lock().unwrap();
         let v = slot
             .as_ref()
-            .filter(|v| session_id.is_none_or(|id| id == v.session_id))?;
-        v.mic.store(!muted, Ordering::Relaxed);
-        v.handle.set_muted(muted);
-        (v.lifetime_id, v.session_id, v.room_name.clone())
+            .filter(|v| session_id == v.session_id && v.ui.lifetime.owns_join(v.join_gen))?;
+        let handle = v.handle.as_ref()?;
+        v.mic.store(!muted, Ordering::Release);
+        handle.set_muted(muted);
+        v.session_id
     };
-    notify(lifetime_id, sid, name, muted);
-    send(Some(lifetime_id), Command::SyncVoiceUi);
+    sync_voice_ui();
+    refresh_voice_notification(sid);
     Some((sid, !muted))
 }
 
 pub fn update_voice_room_name(lifetime_id: u64, session_id: u64, room_name: &str) {
-    let muted = {
+    {
         let mut slot = VOICE.lock().unwrap();
         let Some(v) = slot
             .as_mut()
-            .filter(|v| v.lifetime_id == lifetime_id && v.session_id == session_id)
+            .filter(|v| v.ui.lifetime.id == lifetime_id && v.session_id == session_id)
         else {
             return;
         };
         v.room_name = room_name.into();
-        !v.mic.load(Ordering::Relaxed)
-    };
-    notify(lifetime_id, session_id, room_name.into(), muted);
+    }
+    refresh_voice_notification(session_id);
 }
 
 pub fn copy_to_clipboard(lifetime_id: u64, text: &str) -> bool {
@@ -323,7 +395,7 @@ pub fn play_pcm(session_id: u64, peer: String, samples: Vec<i16>) {
         .unwrap()
         .as_ref()
         .filter(|v| v.session_id == session_id)
-        .map(|v| v.lifetime_id);
+        .map(|v| v.ui.lifetime.id);
     let Some(id) = id else {
         return;
     };
@@ -360,13 +432,14 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onPcm(
     if env.get_short_array_region(&array, 0, &mut samples).is_err() {
         return;
     }
-    if let Some(v) = VOICE
+    if let Some(handle) = VOICE
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|v| v.session_id == session_id as u64 && v.mic.load(Ordering::Relaxed))
+        .filter(|v| v.session_id == session_id as u64 && v.mic.load(Ordering::Acquire))
+        .and_then(|v| v.handle.as_ref())
     {
-        let _ = v.handle.send_pcm(samples);
+        let _ = handle.send_pcm(samples);
     }
 }
 
@@ -375,8 +448,13 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onNetworkChanged(
     _env: jni::JNIEnv,
     _class: JClass,
 ) {
-    if let Some(v) = VOICE.lock().unwrap().as_ref() {
-        v.handle.notify_network_change();
+    if let Some(handle) = VOICE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|v| v.handle.as_ref())
+    {
+        handle.notify_network_change();
     }
 }
 
@@ -387,7 +465,7 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onSetMicMuted(
     sid: jlong,
     muted: jboolean,
 ) {
-    set_mic_muted(Some(sid as u64), muted != 0);
+    set_mic_muted(sid as u64, muted != 0);
 }
 
 #[no_mangle]
@@ -416,7 +494,7 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onActivityResumed
     _class: JClass,
 ) {
     FOREGROUND.store(true, Ordering::Relaxed);
-    send(None, Command::SyncVoiceUi);
+    sync_voice_ui();
 }
 
 #[no_mangle]
