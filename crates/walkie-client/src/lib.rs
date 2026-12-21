@@ -998,16 +998,16 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
             }
         }
     });
-    let toggle_mic = mic.clone();
     let mic_room = room.clone();
     let ui = app.as_weak();
     app.on_toggle_mic(move || {
         if let Some(w) = ui.upgrade() {
             if w.get_in_voice() {
                 let sid = mic_room.lock().unwrap().generation;
-                if let Some((_, enabled)) =
-                    platform::set_mic_muted(sid, toggle_mic.load(Ordering::Acquire))
-                {
+                // Derive target mute state from the displayed button ("Mute mic" -> mute,
+                // "Unmute mic" -> unmute) so a concurrent notification Mute never unmutes.
+                let request_muted = w.get_mic_on();
+                if let Some((_, enabled)) = platform::set_mic_muted(sid, request_muted) {
                     w.set_mic_on(enabled);
                 }
             }
@@ -1478,9 +1478,12 @@ fn worker(
                     if !still_alive {
                         return Ok(());
                     }
-                    if let EnrollmentCommit::NeedsPersist(e) = commit {
-                        status(&ui, format!("Signed in, retrying device save: {e}"));
-                    }
+                    let final_status = match commit {
+                        EnrollmentCommit::Persisted => String::new(),
+                        EnrollmentCommit::NeedsPersist(e) => {
+                            format!("Signed in, retrying device save: {e}")
+                        }
+                    };
                     seen_credential_epoch = epoch;
                     seen_logout_status = LogoutStatus::None;
                     session = new_session;
@@ -1500,7 +1503,7 @@ fn worker(
                         w.set_server_url(server_display.into());
                         w.set_parent_token("".into());
                         w.set_invite("".into());
-                        w.set_status("".into());
+                        w.set_status(final_status.into());
                         w.set_admin_status("".into());
                         w.set_admin_status_error(false);
                     });
@@ -1521,17 +1524,22 @@ fn worker(
                     if body.trim().is_empty() || body.chars().count() > 2000 {
                         return Err(ApiError::client("Messages can be 1–2,000 characters."));
                     }
+                    // Quarantine any unowned legacy draft BEFORE inspecting or creating
+                    // pending state so a quarantine failure never enables Discard retry over it.
+                    quarantine_legacy_pending(&pending_path).map_err(ApiError::client)?;
+                    if pending.is_none() {
+                        // Recover an existing same-owner draft if startup hit a transient read error.
+                        if let Some(existing) = load_account_pending(&session, &pending_path) {
+                            pending = Some(existing);
+                        }
+                    }
                     if let Some(p) = pending.as_ref() {
                         if p.channel != ch || p.body != body.trim() {
                             return Err(ApiError::client(
                                 "Retry your unsent message before sending a different one.",
                             ));
                         }
-                    }
-                    // Quarantine any unowned legacy draft BEFORE mutating in-memory pending
-                    // so a quarantine failure never enables Discard retry over it.
-                    quarantine_legacy_pending(&pending_path).map_err(ApiError::client)?;
-                    if pending.is_none() {
+                    } else {
                         pending = Some(Pending {
                             id: uuid::Uuid::new_v4().to_string(),
                             channel: ch,
