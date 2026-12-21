@@ -272,38 +272,43 @@ fn load_account_state(session: &Session, path: &PathBuf) -> State {
     }
 }
 
-fn quarantine_legacy_pending(path: &PathBuf) -> Result<(), String> {
+fn inspect_pending(path: &PathBuf) -> Result<Option<Pending>, String> {
     let _guard = FILE_IO.lock().unwrap();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("Could not inspect existing unsent draft.".to_owned()),
     };
     match serde_json::from_slice::<Option<Pending>>(&bytes) {
-        Ok(None) => return Ok(()),
-        Ok(Some(pending)) if !pending.owner.is_empty() => return Ok(()),
+        Ok(None) => return Ok(None),
+        Ok(Some(pending)) if !pending.owner.is_empty() => return Ok(Some(pending)),
         Ok(Some(_)) | Err(_) => {}
     }
     let quarantine = path.with_file_name(format!("outgoing.legacy.{}.json", uuid::Uuid::new_v4()));
     std::fs::rename(path, &quarantine)
+        .map(|_| None)
         .map_err(|_| "Could not preserve previous unsent draft.".to_owned())
 }
 
-fn load_account_pending(session: &Session, path: &PathBuf) -> Option<Pending> {
+fn load_account_pending(session: &Session, path: &PathBuf) -> Result<Option<Pending>, String> {
     let expected = account_owner(session);
-    if expected.is_empty() {
-        return None;
+    Ok(inspect_pending(path)?.filter(|draft| draft.owner == expected))
+}
+
+#[derive(Default)]
+struct MicPress(std::cell::Cell<Option<(u64, bool)>>);
+
+impl MicPress {
+    fn begin(&self, session: u64, displayed_on: bool) {
+        self.0.set(Some((session, displayed_on)));
     }
-    let Some(pending) = load::<Option<Pending>>(path) else {
-        return None;
-    };
-    if pending.owner == expected {
-        return Some(pending);
+
+    fn finish(&self, session: u64) -> Option<bool> {
+        self.0
+            .take()
+            .filter(|(sid, _)| *sid == session)
+            .map(|(_, mute)| mute)
     }
-    if pending.owner.is_empty() {
-        let _ = quarantine_legacy_pending(path);
-    }
-    None
 }
 
 enum Command {
@@ -613,6 +618,15 @@ fn session_still_active(lifetime: &Lifetime, expected_epoch: u64) -> bool {
     let (epoch, logout_status) = credential_snapshot();
     epoch == expected_epoch && logout_status == LogoutStatus::None
 }
+fn device_save_pending(epoch: u64) -> bool {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    state.logout_status == LogoutStatus::None
+        && state
+            .pending_persist
+            .as_ref()
+            .is_some_and(|(op, _)| *op == epoch)
+}
+
 fn retry_pending_credential_save(session_path: &PathBuf) -> Option<Result<(), String>> {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
     let (op, pending_session) = state.pending_persist.clone()?;
@@ -998,16 +1012,20 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
             }
         }
     });
+    // Notification updates can redraw the button between pointer down and click.
+    let press = std::rc::Rc::new(MicPress::default());
+    let start = press.clone();
+    let start_room = room.clone();
+    app.on_press_mic(move |displayed_on| {
+        start.begin(start_room.lock().unwrap().generation, displayed_on);
+    });
     let mic_room = room.clone();
     let ui = app.as_weak();
     app.on_toggle_mic(move || {
-        if let Some(w) = ui.upgrade() {
+        let sid = mic_room.lock().unwrap().generation;
+        if let (Some(w), Some(mute)) = (ui.upgrade(), press.finish(sid)) {
             if w.get_in_voice() {
-                let sid = mic_room.lock().unwrap().generation;
-                // Derive target mute state from the displayed button ("Mute mic" -> mute,
-                // "Unmute mic" -> unmute) so a concurrent notification Mute never unmutes.
-                let request_muted = w.get_mic_on();
-                if let Some((_, enabled)) = platform::set_mic_muted(sid, request_muted) {
+                if let Some((_, enabled)) = platform::set_mic_muted(sid, mute) {
                     w.set_mic_on(enabled);
                 }
             }
@@ -1186,7 +1204,8 @@ fn worker(
     let pending_path = dir.join("outgoing.json");
     let (mut session, mut seen_credential_epoch, mut seen_logout_status) =
         load_credentials(&session_path);
-    let mut pending: Option<Pending> = load_account_pending(&session, &pending_path);
+    let mut pending: Option<Pending> =
+        load_account_pending(&session, &pending_path).unwrap_or_default();
     let mut state: State = load_account_state(&session, &cache_path);
     let mut admin_state = admin::AdminState::default();
     let mut admin_message_channel = String::new();
@@ -1221,6 +1240,7 @@ fn worker(
         render(&ui, &state, &mut channel);
     }
     voice.sync(&ui);
+    let mut warning_visible = false;
     loop {
         if ui.lifetime.stopped() {
             teardown_voice(&ui, &mut voice, MUTED_START);
@@ -1314,6 +1334,11 @@ fn worker(
             let mut live = room.lock().unwrap();
             live.members = state.members.clone();
             live.me = state.me.clone();
+        }
+        let saving = device_save_pending(seen_credential_epoch);
+        if saving != warning_visible {
+            warning_visible = saving;
+            update(&ui, move |w| w.set_save_pending(saving));
         }
         let command = rx.recv_timeout(Duration::from_millis(150));
         // If a logout started while idle/blocked, do not execute queued authenticated
@@ -1526,12 +1551,10 @@ fn worker(
                     }
                     // Quarantine any unowned legacy draft BEFORE inspecting or creating
                     // pending state so a quarantine failure never enables Discard retry over it.
-                    quarantine_legacy_pending(&pending_path).map_err(ApiError::client)?;
+                    let stored =
+                        load_account_pending(&session, &pending_path).map_err(ApiError::client)?;
                     if pending.is_none() {
-                        // Recover an existing same-owner draft if startup hit a transient read error.
-                        if let Some(existing) = load_account_pending(&session, &pending_path) {
-                            pending = Some(existing);
-                        }
+                        pending = stored;
                     }
                     if let Some(p) = pending.as_ref() {
                         if p.channel != ch || p.body != body.trim() {
@@ -1609,7 +1632,7 @@ fn worker(
                 if pending.is_none() {
                     continue;
                 }
-                if let Err(e) = quarantine_legacy_pending(&pending_path) {
+                if let Err(e) = inspect_pending(&pending_path) {
                     status(&ui, e);
                     continue;
                 }
@@ -2356,6 +2379,20 @@ fn handle_admin_error(
 mod tests {
     use super::*;
     #[test]
+    fn mic_click_preserves_press_intent_across_notification_mute() {
+        let press = MicPress::default();
+        let mut enabled = true;
+        press.begin(7, enabled);
+        enabled = false; // notification mute and UI refresh
+        assert!(!enabled);
+        enabled = !press.finish(7).unwrap();
+        assert!(!enabled);
+        assert_eq!(press.finish(7), None);
+        press.begin(7, false);
+        assert_eq!(press.finish(8), None);
+    }
+
+    #[test]
     fn voice_reset_mutes_and_rejects_stale_commands_across_rejoins_and_lifetimes() {
         let mic = Arc::new(AtomicBool::new(true));
         let room = RoomState::default();
@@ -2473,7 +2510,10 @@ mod tests {
         assert!(save_account_data(&active_lifetime, enrollment, &pending_file, &pending_a).is_ok());
         assert_eq!(load_account_state(&old, &cache).messages.len(), 1);
         assert_eq!(
-            load_account_pending(&old, &pending_file).unwrap().body,
+            load_account_pending(&old, &pending_file)
+                .unwrap()
+                .unwrap()
+                .body,
             "Private A draft"
         );
         // Ordinary I/O failure is distinguished from StaleSession.
@@ -2514,7 +2554,9 @@ mod tests {
             token: "account-b-token".into(),
         };
         assert!(load_account_state(&account_b, &cache).messages.is_empty());
-        assert!(load_account_pending(&account_b, &pending_file).is_none());
+        assert!(load_account_pending(&account_b, &pending_file)
+            .unwrap()
+            .is_none());
 
         // Retrying logout against the writable path transitions to Committed and clears files.
         assert!(commit_logout_durable(logout, &file, &cache, &pending_file).unwrap());
@@ -2543,7 +2585,9 @@ mod tests {
                 owner: String::new(),
             });
             write_state(None, &legacy_path, &legacy_pending).unwrap();
-            assert!(load_account_pending(&account_b, &legacy_path).is_none());
+            assert!(load_account_pending(&account_b, &legacy_path)
+                .unwrap()
+                .is_none());
         }
         let quarantined_ids: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -2589,6 +2633,12 @@ mod tests {
         assert_eq!(in_mem.token, old.token);
         assert_eq!(in_mem_epoch, recoverable_op);
         assert_eq!(in_mem_status, LogoutStatus::None);
+        assert!(device_save_pending(in_mem_epoch));
+        assert!(matches!(
+            retry_pending_credential_save(&bad_path),
+            Some(Err(_))
+        ));
+        assert!(device_save_pending(in_mem_epoch));
         let new_draft = Some(Pending {
             id: "post-enroll-draft".into(),
             channel: "general".into(),
@@ -2599,15 +2649,19 @@ mod tests {
             save_account_data(&active_lifetime, recoverable_op, &pending_file, &new_draft).is_ok()
         );
         assert_eq!(retry_pending_credential_save(&file), Some(Ok(())));
+        assert!(!device_save_pending(in_mem_epoch));
         assert_eq!(load::<Session>(&file).token, old.token);
         assert_eq!(
-            load_account_pending(&old, &pending_file).unwrap().id,
+            load_account_pending(&old, &pending_file)
+                .unwrap()
+                .unwrap()
+                .id,
             "post-enroll-draft"
         );
         // Unreadable outgoing.json path propagates error from quarantine instead of treating as absent.
         let dir_as_file = dir.join("not-a-file");
         std::fs::create_dir(&dir_as_file).unwrap();
-        assert!(quarantine_legacy_pending(&dir_as_file).is_err());
+        assert!(load_account_pending(&old, &dir_as_file).is_err());
 
         let clear_after_recover = begin_logout();
         assert!(commit_logout_durable(clear_after_recover, &file, &cache, &pending_file).unwrap());

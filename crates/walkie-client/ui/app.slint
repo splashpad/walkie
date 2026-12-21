@@ -406,6 +406,10 @@ export component AppWindow inherits Window {
     in-out property <string> parent-token;
     in-out property <string> display-name;
     in-out property <string> status: "";
+    in-out property <bool> save-pending: false;
+    private property <string> display-status: root.save-pending && !root.status.starts-with("Signed in, retrying")
+        ? "Signed in, retrying device save." + (root.status == "" ? "" : " " + root.status)
+        : root.status;
     in-out property <string> channel: "general";
     in-out property <string> channel-name;
     in-out property <string> channel-kind;
@@ -474,6 +478,7 @@ export component AppWindow inherits Window {
     callback delete-message(string);
     callback select-admin-message-channel(string);
     callback toggle-voice;
+    callback press-mic(bool);
     callback toggle-mic;
 
     // Keyboard geometry is reported in window coordinates by the mobile backend.
@@ -908,7 +913,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Rectangle {
+                    if root.display-status != "": Rectangle {
                         border-radius: 10px;
                         background: #1b2c34;
                         border-width: 1px;
@@ -916,7 +921,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             Text {
-                                text: root.status;
+                                text: root.display-status;
                                 color: #c7d5da;
                                 wrap: word-wrap;
                                 font-size: 13px;
@@ -1054,8 +1059,8 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #a3b5bc;
                         wrap: word-wrap;
                         font-size: 12px;
@@ -2140,8 +2145,8 @@ export component AppWindow inherits Window {
                         color: #a3b5bc;
                         wrap: word-wrap;
                     }
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #8ba0aa;
                         wrap: word-wrap;
                     }
@@ -2358,8 +2363,8 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #8ba0aa;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -2756,6 +2761,11 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 mic-ta := TouchArea {
+                                    pointer-event(event) => {
+                                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                            root.press-mic(root.mic-on);
+                                        }
+                                    }
                                     clicked => { root.toggle-mic(); }
                                 }
                             }
