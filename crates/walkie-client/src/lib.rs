@@ -501,11 +501,13 @@ struct CredentialState {
     next_op: u64,
     committed_epoch: u64,
     logout_epoch: u64,
+    logout_erased_epoch: u64,
 }
 static CREDENTIAL_STATE: Mutex<CredentialState> = Mutex::new(CredentialState {
     next_op: 0,
     committed_epoch: 0,
     logout_epoch: 0,
+    logout_erased_epoch: 0,
 });
 fn begin_enrollment() -> u64 {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
@@ -518,6 +520,15 @@ fn enrollment_valid(op: u64) -> bool {
 }
 fn committed_credential_epoch() -> u64 {
     CREDENTIAL_STATE.lock().unwrap().committed_epoch
+}
+// Read session and its corresponding committed epoch atomically so a replacement
+// Activity can neither resurrect a pending sign-out nor miss a concurrent commit.
+fn load_credentials(path: &PathBuf) -> (Session, u64) {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    if state.logout_epoch > state.logout_erased_epoch {
+        return (Session::default(), state.committed_epoch);
+    }
+    (load(path), state.committed_epoch)
 }
 fn commit_enrollment(op: u64, path: &PathBuf, session: &Session) -> Result<(), String> {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
@@ -542,11 +553,12 @@ fn commit_logout_durable(
     cache_path: &PathBuf,
     pending_path: &PathBuf,
 ) -> Result<bool, String> {
-    let state = CREDENTIAL_STATE.lock().unwrap();
+    let mut state = CREDENTIAL_STATE.lock().unwrap();
     if state.committed_epoch > op {
         return Ok(false);
     }
     write_state(None, session_path, &Session::default())?;
+    state.logout_erased_epoch = state.logout_erased_epoch.max(op);
     let _ = write_state(None, cache_path, &State::default());
     let _ = write_state(None, pending_path, &Option::<Pending>::None);
     Ok(true)
@@ -982,7 +994,7 @@ fn worker(
     let cache_path = dir.join("cache.json");
     let pending_path = dir.join("outgoing.json");
     let mut pending: Option<Pending> = load(&pending_path);
-    let mut session: Session = load(&session_path);
+    let (mut session, mut seen_credential_epoch) = load_credentials(&session_path);
     let mut state: State = load(&cache_path);
     let mut admin_state = admin::AdminState::default();
     let mut admin_message_channel = String::new();
@@ -1002,7 +1014,6 @@ fn worker(
         });
     }
     let mut last_poll = Instant::now() - Duration::from_secs(10);
-    let mut seen_credential_epoch = committed_credential_epoch();
     let lifetime_id = ui.lifetime.id;
     let mut voice = WorkerVoice::new(mic.clone(), room.clone());
     let voice_lifecycle = VOICE_LIFECYCLE.get_or_init(Default::default);
@@ -1723,24 +1734,45 @@ fn worker(
         if ui.lifetime.stopped() {
             continue;
         }
-        if session.token.is_empty() {
-            let current_epoch = committed_credential_epoch();
-            if current_epoch > seen_credential_epoch {
-                seen_credential_epoch = current_epoch;
-                let restored: Session = load(&session_path);
-                if !restored.token.is_empty() {
-                    session = restored;
-                    last_poll = Instant::now() - Duration::from_secs(10);
-                    let server = session.server.clone();
-                    update(&ui, move |w| {
-                        w.set_connected(true);
-                        w.set_server_url(server.into());
-                        w.set_busy(false);
-                        w.set_invite("".into());
-                        w.set_parent_token("".into());
-                        w.set_status("".into());
-                    });
-                }
+        if committed_credential_epoch() > seen_credential_epoch {
+            let (reloaded, current_epoch) = load_credentials(&session_path);
+            seen_credential_epoch = current_epoch;
+            if reloaded.token.is_empty() && !session.token.is_empty() {
+                teardown_voice(&ui, &mut voice, MUTED_START);
+                session = Session::default();
+                state = State::default();
+                admin_state = admin::AdminState::default();
+                admin_message_channel.clear();
+                pending = None;
+                update(&ui, |w| {
+                    w.set_busy(false);
+                    w.set_has_pending(false);
+                    w.set_draft("".into());
+                    w.set_parent_token("".into());
+                    w.set_invite("".into());
+                    w.set_connected(false);
+                    w.set_is_parent(false);
+                    w.set_settings(false);
+                    clear_admin_ui(&w);
+                    w.set_members(ModelRc::default());
+                    w.set_members_label("".into());
+                    w.set_messages(ModelRc::default());
+                    w.set_in_voice(false);
+                    w.set_mic_on(false);
+                    w.set_status("Signed out.".into());
+                });
+            } else if !reloaded.token.is_empty() && reloaded.token != session.token {
+                session = reloaded;
+                last_poll = Instant::now() - Duration::from_secs(10);
+                let server = session.server.clone();
+                update(&ui, move |w| {
+                    w.set_connected(true);
+                    w.set_server_url(server.into());
+                    w.set_busy(false);
+                    w.set_invite("".into());
+                    w.set_parent_token("".into());
+                    w.set_status("".into());
+                });
             }
         }
         if !session.token.is_empty() && last_poll.elapsed() >= Duration::from_secs(2) {
@@ -1827,7 +1859,9 @@ fn force_sign_out(
             let op = state.next_op;
             state.logout_epoch = op;
             state.committed_epoch = op;
-            let _ = write_state(None, session_path, session);
+            if write_state(None, session_path, session).is_ok() {
+                state.logout_erased_epoch = state.logout_erased_epoch.max(op);
+            }
         }
     }
     let _ = save(&ui.lifetime, cache_path, state);
@@ -1978,12 +2012,26 @@ mod tests {
         assert!(!worker.join().unwrap().unwrap());
         assert_eq!(load::<Session>(&file).token, old.token);
 
-        // Explicit logout durably erases credentials even after Activity shutdown.
+        // Pending logout blocks replacement Activity from resurrecting old on-disk token
+        // even before the dedicated logout thread finishes erasing session.json.
         let logout = begin_logout();
+        let (during_logout, logout_seen) = load_credentials(&file);
+        assert!(during_logout.token.is_empty());
+        assert_eq!(logout_seen, logout);
         assert!(commit_logout_durable(logout, &file, &cache, &pending_file).unwrap());
         assert!(load::<Session>(&file).token.is_empty());
         assert!(complete_enrollment(&lifetime, enrollment, &file, &old).is_err());
         assert!(load::<Session>(&file).token.is_empty());
+
+        // Atomic load_credentials pairs session snapshot with epoch so subsequent commit is observed.
+        let (empty_before, epoch_before) = load_credentials(&file);
+        assert!(empty_before.token.is_empty());
+        let late_join = begin_enrollment();
+        commit_enrollment(late_join, &file, &old).unwrap();
+        assert!(committed_credential_epoch() > epoch_before);
+        let (restored, epoch_after) = load_credentials(&file);
+        assert_eq!(restored.token, old.token);
+        assert_eq!(epoch_after, late_join);
 
         // A newer committed enrollment still supersedes an older in-flight attempt.
         let pending = begin_enrollment();

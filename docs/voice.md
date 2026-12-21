@@ -70,7 +70,9 @@ and the same controls are available in the app.
 Every join starts muted. The microphone foreground service continues capture and
 playback across Home, app switches and screen lock. Muting stops transmission
 while the recorder stays open. Audio focus loss alone leaves the session intact.
-Walkie prefers a connected headset and otherwise requests the speaker. On Android
+Walkie prefers a connected communication headset (via `setCommunicationDevice`
+on Android 12+ and wired/USB or Bluetooth SCO with automatic speaker fallback on
+Android 8–11) and otherwise requests the speaker. On Android
 10 and later, **Mic paused by system** indicates system silencing. It preserves
 the user's mute setting, so an unmuted mic can resume when the restriction ends.
 
