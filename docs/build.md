@@ -15,9 +15,14 @@ docker run --rm \
   walkie-android
 ```
 
-The app uses direct P2P voice in the single `io.splashpad.walkie` package.
-Peer signaling is built into the server without an enablement flag.
-There is no automatic relay fallback.
+Android 1.3.1 (code 12) uses the existing `io.splashpad.walkie` package.
+Voice uses end-to-end encrypted peer QUIC with IPv4/IPv6 and automatic fallback
+through the authenticated `/iroh/` gateway. Check that
+`cargo tree -p walkie-client -e features` excludes the iroh relay server feature.
+Host tests need Python 3.11+ for isolated signaling and V3 relay tests.
+Build the separate gateway image with
+`docker build -t walkie-server:test -f Dockerfile.server .`.
+See [server setup](server.md) for relay configuration and metadata visibility.
 
 Output: `artifacts/walkie-arm64-debug.apk`. Preserve the `walkie-debug-signing`
 volume so test updates retain the same signature. The keystore is never committed.

@@ -184,3 +184,18 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onBackground(
         voice.shutdown();
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onNetworkChanged(
+    _env: jni::JNIEnv,
+    _class: JClass,
+) {
+    let voice = VOICE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(voice, _)| voice.clone());
+    if let Some(voice) = voice {
+        voice.notify_network_change();
+    }
+}

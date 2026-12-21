@@ -1,31 +1,39 @@
-# Direct peer-to-peer voice
+# Peer voice
 
-Direct peer voice is the only architecture. There are no transport feature flags,
-alternate app IDs, relay service, or media-relay fallback. Physical-phone
-acceptance remains a separate release gate.
+Walkie uses a mesh of peer-authenticated MoQ/QUIC connections. Each pair can
+use a direct IPv4 or IPv6 route or automatically fall back to the self-hosted
+authenticated iroh relay. The selected path can change during a call.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[Phone A] <-->|MoQ over authenticated QUIC| B[Phone B]
-    A <-->|HTTPS membership and discovery| S[Walkie API behind Cloudflare Tunnel]
-    B <-->|HTTPS membership and discovery| S
+    A[Phone A] <-->|Direct QUIC| B[Phone B]
+    A <-->|Encrypted packets over WebSocket| R[Walkie iroh relay]
+    B <-->|Encrypted packets over WebSocket| R
+    R -->|Loopback authorization| S[Walkie API]
+    A <-->|HTTPS signaling| S
+    B <-->|HTTPS signaling| S
 ```
 
-The server manages invites, channels, membership and expiring peer discovery.
-**No media passes through the Walkie server or Cloudflare Tunnel.** There is no
-Walkie or iroh media-relay fallback. An unreachable peer fails visibly.
-Existing members keep polling for membership/revocation; the control plane is
-not a media intermediary. Cloudflare-compatible HTTPS signaling is implemented;
-authenticated join/poll/leave through a deployed Cloudflare Tunnel has also passed.
-This validates the control plane, not off-tailnet media.
+Audio is end-to-end encrypted between peers. The API binds endpoint keys to
+members and sees room membership and address candidates. The relay can see
+endpoint IDs, traffic volume and timing. A TLS proxy or tunnel can see HTTP
+headers and connection metadata. Protect credentials and disable request logging.
+Peers trust the server's key assignments. No public discovery, captive portal
+check or automatic router port mapping is enabled.
 
-The initial phone test setup uses Tailscale for reachable peer addresses. A direct
-iroh connection over Tailscale can still use DERP underneath: this does **not**
-prove independent public-internet NAT traversal. Removing Tailscale requires a
-separate direct-only NAT traversal investigation, and some restrictive networks
-may not permit direct connectivity at all.
+The client generates a key before requesting relay configuration. It sends
+only the endpoint-bound relay credential as a Bearer header on the WebSocket.
+The gateway verifies the proven key and token over loopback. Polls renew the
+matching session beyond the initial 30 seconds. The gateway checks the active
+set every two seconds and disconnects unauthorized endpoints.
+
+Both the API and client check advertised relay URLs against configured values.
+Clients advertise `iroh-relay-v1` to exchange relay-only offers. The server
+keeps the `p2p-direct` wire identifier and hides peers without IP candidates
+from 1.3.0 clients. Older servers returning 404 for relay configuration continue
+to work in direct-only mode.
 
 ## Implemented boundaries
 
@@ -58,7 +66,7 @@ Use a development machine, never the production host:
 
 ```sh
 python3 -m unittest discover -s server -p 'test_*.py'
-cargo test --locked -p walkie-voice --lib
+cargo test --locked --workspace
 cargo build --locked -p walkie-voice --examples
 python3 scripts/test-p2p-probe.py target/debug/examples/p2p_probe
 python3 scripts/test-p2p-room.py
@@ -86,20 +94,16 @@ approximately ten seconds and reports the actual selected connection route.
 
 ## Evidence and promotion gates
 
-On Omarchy, the direct transport suite passes 16 tests, including concurrent
-three-peer mesh, independent departure, cancelled pairing/retry, unknown-key and
-wrong-room rejection, mute, expiry and teardown. The server suite passes 25 tests,
-including peer authorization/lease/capacity cases. Initial two-process probes
-received 490 frames each. The authenticated three-client HTTPS test received
-1,490 matching frames per client in 15 seconds, verified initial mute, and kept
-the remaining pair exchanging 199 frames each over four seconds after a departure.
-These are automated/synthetic tests, not phone audio.
+The workspace tests exercise real V3 WebSocket admission, forced relay-only
+bidirectional PCM, direct path selection with a relay, reconnect and eviction.
+The two- and three-client probes exercise direct connections with synthetic PCM.
 
-Room signaling polls every two seconds with a four-second request timeout.
-The first HTTP/auth failure tears down the room (fail closed); roster removal
-revokes callbacks before dropping transports. A crashed process may retain a
-server presence slot until its 30-second lease expires. The client permits three
-connection attempts per peer session, then requires a user rejoin.
+The controller polls every two seconds with a four-second timeout. A transient
+failure revokes media immediately and retries within the existing lease. Only
+a fresh authenticated snapshot restores audio. Invalid snapshots, authorization
+errors and lease expiry end the room. Local network changes and new peer
+candidates reset the three-attempt retry budget. A slower route can establish
+a new latency baseline after sustained arrivals while replayed frames are dropped.
 
 Before declaring production acceptance:
 
@@ -107,7 +111,7 @@ Before declaring production acceptance:
 2. Build/install the APK; test joining, microphone permission, mute,
    background/lock teardown and sustained microphone state on real phones.
 3. Two phones: same Wi-Fi, different Wi-Fi, cellular/Wi-Fi, then a blocked direct
-   path. The last case must fail clearly, not silently route media via the server.
+   path. Verify relayed audio in both directions and recovery after a network change.
 4. Three physical phones and a sustained 30-minute call: every pair connected,
    simultaneous speakers, reconnects, latency, gaps, CPU and battery.
 5. Revocation, room archive and signaling outage must fail closed within the

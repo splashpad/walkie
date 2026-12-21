@@ -54,6 +54,72 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         return joined
 
+    def test_internal_auth_is_private_and_endpoint_bound(self):
+        from unittest.mock import patch
+        def internal(path, data=None, secret='internal'):
+            req = urllib.request.Request(self.url + '/internal/' + path,
+                                         data=json.dumps(data).encode() if data else None,
+                                         headers={'Content-Type': 'application/json',
+                                                  'X-Walkie-Internal-Secret': secret})
+            try:
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code
+
+        with patch.dict(os.environ, WALKIE_INTERNAL_SECRET=''):
+            self.assertEqual(internal('relay-active'), 404)
+        with patch.dict(os.environ, WALKIE_INTERNAL_SECRET='internal'):
+            self.assertEqual(internal('relay-active', secret='wrong'), 404)
+            self.assertEqual(internal('relay-auth', {'bad': True}, 'wrong'), 404)
+            self.store.relays = [dict(url='/iroh/', quic_port=None, use_auth=True)]
+            endpoint = 'a'*64
+            code, result = self.request('/api/voice/p2p/relay-config',
+                                        dict(channel_id='voice', endpoint_id=endpoint), ADMIN)
+            self.assertEqual(code, 200)
+            token = result['relays'][0]['auth_token']
+            generation = internal('relay-active')['generations'][endpoint]
+            self.assertRegex(generation, r'^[0-9a-f]{32}$')
+            for key, value, allowed in [(endpoint, token, True), ('b'*64, token, False), (endpoint, 'bad', False)]:
+                expected = dict(allow=True, generation=generation) if allowed else dict(allow=False)
+                self.assertEqual(internal('relay-auth', dict(endpoint_id=key, token=value)), expected)
+
+    def test_configured_relays(self):
+        from unittest.mock import patch
+        from relay_config import configured_relays
+        with patch.dict(os.environ, WALKIE_EMBEDDED_RELAY='1', WALKIE_PUBLIC_ORIGIN='',
+                        WALKIE_RELAY_URLS='', WALKIE_RELAY_PUBLIC_URLS=''):
+            self.assertEqual(configured_relays()[0]['url'], '/iroh/')
+            os.environ['WALKIE_PUBLIC_ORIGIN'] = 'https://Family.example:443'
+            self.assertEqual(configured_relays()[0]['url'], 'https://family.example/iroh/')
+            os.environ['WALKIE_RELAY_URLS'] = 'https://family.example/iroh,https://other.example'
+            self.assertEqual([r['use_auth'] for r in configured_relays()], [True, False])
+            for invalid in ['https://a.example?x=1', 'https://u@a.example', 'https://a.example#x',
+                            'http://example.org', 'https://'+'a'*249, 'https://a,'*5,
+                            '[{"url":"https://other.example","use_auth":true}]',
+                            '[{"url":"https://family.example/iroh/","use_auth":false}]',
+                            '[{"url":"https://other.example","quic_port":0}]']:
+                os.environ['WALKIE_RELAY_URLS'] = invalid
+                with self.assertRaises(ValueError, msg=invalid):
+                    configured_relays()
+            os.environ['WALKIE_RELAY_URLS'] = '[{"url":"https://other.example","use_auth":false}]'
+            self.assertEqual(configured_relays(), [dict(url='https://other.example/', use_auth=False, quic_port=None)])
+
+    def test_public_relay_override_controls_v3_discovery(self):
+        from unittest.mock import patch
+        from relay_config import configured_relays
+        with patch.dict(os.environ, WALKIE_EMBEDDED_RELAY='1', WALKIE_PUBLIC_ORIGIN='https://family.example',
+                        WALKIE_RELAY_URLS='', WALKIE_RELAY_PUBLIC_URLS='https://Z.example/iroh, https://a.example'):
+            self.assertEqual(configured_relays(), [dict(url='https://z.example/iroh/', use_auth=True, quic_port=None)])
+            for raw in ('https://family.example/iroh/', '[{"url":"https://family.example/iroh/","use_auth":true}]'):
+                os.environ['WALKIE_RELAY_URLS'] = raw
+                with self.assertRaisesRegex(ValueError, 'WALKIE_RELAY_PUBLIC_URLS'):
+                    configured_relays()
+            os.environ['WALKIE_RELAY_URLS'] = '[{"url":"https://z.example/iroh/","use_auth":false}]'
+            with self.assertRaisesRegex(ValueError, 'use_auth=true'):
+                configured_relays()
+
     def test_auth_and_single_use_invite(self):
         self.assertEqual(self.request('/health')[0], 200)
         self.assertEqual(self.request('/api/state')[0], 401)

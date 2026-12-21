@@ -2,7 +2,7 @@
 
 **Your people. Your place.** A small, native, invite-only hangout for family and friends.
 
-Walkie for Android includes server-managed text and voice channels, four-word invites, live voice avatars/speaking indicators, and an authenticated parent web dashboard. Self-host the HTTPS chat/signaling server; voice flows directly between peers. No public signup, discovery feed or stranger DMs.
+Walkie for Android includes server-managed text and voice channels, four-word invites, live voice avatars/speaking indicators, and an authenticated parent web dashboard. Self-host chat, signaling and an authenticated voice relay on one HTTPS origin. No public signup, discovery feed or stranger DMs.
 
 ## Screenshots
 
@@ -25,7 +25,7 @@ Rust + Slint, inspired by [Flectar Mail's client architecture](https://github.co
 - [Architecture and current limitations](docs/architecture.md)
 - [Self-hosting](docs/server.md)
 - [Secure parent web dashboard](docs/admin.md)
-- [Direct peer voice](docs/voice.md)
+- [Peer voice](docs/voice.md)
 - [Build an Android APK](docs/build.md)
 - [Testing](docs/testing.md) and [release checklist](docs/releasing.md)
 
@@ -39,30 +39,37 @@ flowchart LR
         Core --> Voice[Rust MoQ client]
         Audio[Android microphone and speaker] <--> Voice
     end
-    Core <-->|HTTPS JSON: chat, membership, invites| Caddy[Caddy reverse proxy]
-    Caddy <--> API[Python API]
+    Core <-->|HTTPS chat, membership and invitations| Proxy[HTTPS reverse proxy]
+    Voice <-->|HTTPS signaling and relay grants| Proxy
+    Proxy <-->|HTTP| Edge[Rust walkie-relay gateway]
+    Edge <-->|Loopback API and relay authorization| API[Python API]
     API <--> DB[(SQLite)]
-    API <-->|Expiring authenticated peer discovery| Core
-    Voice <-->|Direct authenticated QUIC / MoQ| Other[Other approved clients]
+    Voice <-->|Preferred direct QUIC / MoQ| Other[Other approved clients]
+    Voice <-->|Encrypted fallback over WSS| Proxy
+    Other <-->|Encrypted fallback over WSS| Proxy
+    Proxy <-->|WebSocket upgrade| Edge
+    Edge <--> Relay[Embedded iroh relay]
 ```
 
 | Component | Responsibility |
 | --- | --- |
 | Rust + Slint client | Native UI, background API work, session/cache files and durable retry IDs. No WebView. |
 | Android platform bridge | Microphone permission, capture, speaker playback and audio mixing through JNI. |
+| Rust walkie-relay gateway | Proxies HTTP to the loopback API, authenticates relay connections and disconnects revoked grants. |
 | Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and peer discovery. No third-party Python dependencies. |
-| Direct P2P mesh | Authenticated voice between peers; four sessions per room. No media relay fallback. |
-| HTTPS proxy / Cloudflare Tunnel | Carries API signaling only; peer media never traverses this route. |
+| Peer voice mesh | Up to four sessions per room. Dual-stack direct paths with automatic fallback through the self-hosted iroh relay. |
+| HTTPS proxy / Cloudflare Tunnel | Carries API requests and encrypted relay traffic over WebSockets. |
 
 **Text flow:** the app posts messages over HTTPS and polls state approximately every
 two seconds. The server returns the latest 100 messages; the app caches them locally.
 Pending sends keep their idempotency key across retries/restarts to avoid duplicate messages.
 
 **Voice flow:** authenticated HTTPS discovery provides short-lived peer membership.
-Each pair exchanges MoQ audio directly over QUIC. Microphones start muted;
+Each pair exchanges end-to-end encrypted MoQ audio over peer-authenticated QUIC. Microphones start muted and
 leaving or backgrounding ends voice. Audio is currently 16 kHz mono PCM in 20 ms
 frames, not Opus. Membership renews without reconnecting or changing the microphone state.
-Cloudflare Tunnel can carry signaling, but does not supply peer NAT traversal.
+The server supplies peer identities. The relay sees endpoint IDs, timing and
+traffic volume while audio remains encrypted between peers.
 Cross-network phone acceptance remains pending; see [P2P status](docs/voice.md).
 
 ### Who controls channels?
@@ -105,11 +112,10 @@ export WALKIE_INVITE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(
 docker compose up -d --build
 ```
 
-The base Compose binds chat/signaling to loopback and enables P2P discovery.
-Add trusted HTTPS (including an explicitly configured Cloudflare Tunnel) before
-connecting phones. The native client rejects plain HTTP. Peers also need direct
-network reachability; unreachable media does not silently fall back to a relay.
-There is one server and one client transport; no relay service is needed.
+Compose publishes the gateway on loopback. Set `WALKIE_PUBLIC_ORIGIN` to
+your HTTPS origin before starting Compose for URL-bound V3 authentication.
+Forward HTTPS and WebSocket upgrades under `/iroh/` to the same listener.
+See [server setup](docs/server.md) for standalone Python and upgrade instructions.
 
 ## First login
 

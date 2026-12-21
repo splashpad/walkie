@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Test authenticated relay gateway
+        run: cargo test --locked -p walkie-relay
       - name: Test actual direct QUIC peers (no external relays)
         run: cargo test --locked -p walkie-voice
       - name: Build synthetic peer probe

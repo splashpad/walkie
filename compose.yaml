@@ -9,6 +9,8 @@ services:
       WALKIE_INVITE: ${WALKIE_INVITE:?Set a random single-use bootstrap invite of at least 16 characters}
       WALKIE_WEB_PASSWORD_HASH: ${WALKIE_WEB_PASSWORD_HASH:-}
       WALKIE_PUBLIC_ORIGIN: ${WALKIE_PUBLIC_ORIGIN:-}
+      WALKIE_RELAY_URLS: ${WALKIE_RELAY_URLS:-}
+      WALKIE_RELAY_PUBLIC_URLS: ${WALKIE_RELAY_PUBLIC_URLS:-}
     ports:
       - "127.0.0.1:8787:8787"
     volumes:

@@ -1,17 +1,30 @@
-//! Direct peer-mesh MoQ/iroh transport. Room membership is enforced by signaling.
+//! Peer-mesh MoQ/iroh transport. Room membership is enforced by signaling.
 //! Exchange public offers through a trusted channel: an offer's key is the peer
 //! you authorize, not merely a routing hint. No public discovery is enabled.
 use super::*;
-use moq_native::iroh::web_transport_iroh::{self, iroh};
+use iroh::Watcher;
+use moq_native::iroh::web_transport_iroh;
 use std::net::SocketAddr;
 use tokio::time::{Instant, timeout};
+pub(crate) use web_transport_iroh::iroh;
 
 pub use iroh::EndpointAddr as Offer;
 
-/// No iroh relay, public discovery, or media fallback is enabled.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub enum NetworkMode {
     DirectOnly,
+    RelayAssisted {
+        relay_map: iroh::RelayMap,
+        require_v3: bool,
+    },
+}
+impl std::fmt::Debug for NetworkMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DirectOnly => "DirectOnly",
+            Self::RelayAssisted { .. } => "RelayAssisted",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,17 +80,34 @@ impl Peer {
             !lifetime.is_zero() && lifetime <= Duration::from_secs(300),
             "invalid lifetime"
         );
-        Self::bind_inner(bind, room, mode, Some(Instant::now() + lifetime)).await
+        let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(bind)?;
+        Self::bind_inner(builder, room, mode, Some(Instant::now() + lifetime)).await
     }
 
     // The room controller owns renewable authorization and closes this endpoint
     // on lease expiry, signaling failure or shutdown. Raw peers remain time-bound.
-    pub(crate) async fn bind_room(bind: SocketAddr, room: &str) -> Result<Self> {
-        Self::bind_inner(bind, room, NetworkMode::DirectOnly, None).await
+    pub(crate) async fn bind_room(
+        secret_key: iroh::SecretKey,
+        room: &str,
+        mode: NetworkMode,
+    ) -> Result<Self> {
+        let builder =
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(secret_key);
+        Self::bind_inner(builder, room, mode, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn bind_room_direct(bind: SocketAddr, room: &str) -> Result<Self> {
+        let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(bind)?;
+        Self::bind_inner(builder, room, NetworkMode::DirectOnly, None).await
     }
 
     async fn bind_inner(
-        bind: SocketAddr,
+        builder: iroh::endpoint::Builder,
         room: &str,
         mode: NetworkMode,
         deadline: Option<Instant>,
@@ -91,13 +121,27 @@ impl Peer {
             .max_concurrent_uni_streams(128_u32.into())
             .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
             .build();
-        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        let mut nr = iroh::NetReportConfig::default();
+        nr.captive_portal_check = false;
+        let builder = builder
             .clear_address_lookup()
-            .clear_ip_transports()
-            .bind_addr(bind)?
-            .relay_mode(match mode {
-                NetworkMode::DirectOnly => iroh::RelayMode::Disabled,
-            })
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .net_report_config(nr);
+        let builder = match mode {
+            NetworkMode::DirectOnly => builder.relay_mode(iroh::RelayMode::Disabled),
+            NetworkMode::RelayAssisted {
+                relay_map,
+                require_v3,
+            } => {
+                let builder = builder.relay_mode(iroh::RelayMode::Custom(relay_map));
+                if require_v3 {
+                    builder.min_relay_protocol_version(iroh::RelayProtocolVersion::V3)
+                } else {
+                    builder
+                }
+            }
+        };
+        let endpoint = builder
             .alpns(vec![b"moq-lite-03".to_vec()])
             .transport_config(transport)
             .bind()
@@ -117,9 +161,36 @@ impl Peer {
         })
     }
 
+    pub async fn wait_online(&self, max_wait: Duration) -> bool {
+        timeout(max_wait, self.endpoint.online()).await.is_ok()
+    }
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+    pub fn relay_url(&self) -> Option<String> {
+        self.offer().relay_urls().next().map(ToString::to_string)
+    }
+
+    pub fn home_relay_status_summary(&self) -> String {
+        let statuses = self.endpoint.home_relay_status().get();
+        let online = statuses.iter().filter(|s| s.is_connected()).count();
+        let failed = statuses.iter().filter(|s| s.last_error().is_some()).count();
+        format!(
+            "{} home relays, {online} online, {failed} failed",
+            statuses.len()
+        )
+    }
+
     /// Contains public key and routing addresses only, never a secret key.
     pub fn offer(&self) -> Offer {
         let mut offer = self.endpoint.addr();
+        // addr() may retain a home relay during reconnect or after denial.
+        offer.addrs.retain(|addr| !addr.is_relay());
+        for status in self.endpoint.home_relay_status().get() {
+            if status.is_connected() {
+                offer = offer.with_relay_url(status.url().clone());
+            }
+        }
         // Explicit loopback/interface binds are useful before address discovery.
         for addr in self.endpoint.bound_sockets() {
             if !addr.ip().is_unspecified() {
@@ -241,6 +312,7 @@ impl Peer {
         let (muted_tx, muted_rx) = watch::channel(true);
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let handle = VoiceHandle {
+            network_change: Arc::default(),
             pcm: pcm_tx,
             muted: muted_tx,
             stop: stop_tx,
@@ -267,13 +339,15 @@ impl Peer {
             status(VoiceStatus::PeerLeft(peer));
             status(VoiceStatus::Disconnected);
         });
-        Ok(Call {
+        let call = Call {
             handle,
             connection,
             task,
             _registration: registration,
             _lease: lease,
-        })
+        };
+        log::info!("voice connected via {:?}", call.route());
+        Ok(call)
     }
 
     pub async fn close(&self) {
@@ -318,7 +392,7 @@ async fn dispatch_incoming(
                 handshakes.spawn(async move {
                     // TLS identity is only available after handshake. Never
                     // expose room or MoQ/media to an unregistered identity.
-                    let Ok(Ok(connection)) = timeout(Duration::from_secs(2), async { incoming.await }).await else { return; };
+                    let Ok(Ok(connection)) = timeout(Duration::from_secs(5), async { incoming.await }).await else { return; };
                     let lease = ConnectionLease(connection);
                     let sender = registry.lock().unwrap().get(&lease.0.remote_id()).and_then(Clone::clone);
                     if let Some(sender) = sender {
@@ -432,9 +506,295 @@ async fn media(
 }
 
 #[cfg(test)]
+#[path = "../../walkie-relay/tests/common/mod.rs"]
+mod family;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::family::{ADMIN, Family};
+    use serde_json::json;
+
+    async fn assisted(family: &Family, relay_only: bool) -> (Peer, String) {
+        let key = iroh::SecretKey::generate();
+        let id = key.public().to_string();
+        let config = family.grant(id.clone()).await;
+        let token = config["auth_token"].as_str().unwrap();
+        let relay = iroh::RelayConfig::new(config["url"].as_str().unwrap().parse().unwrap(), None)
+            .with_auth_token(token);
+        let mode = NetworkMode::RelayAssisted {
+            relay_map: relay.into(),
+            require_v3: true,
+        };
+        assert!(!format!("{mode:?}").contains(token));
+        let peer = if relay_only {
+            let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .secret_key(key)
+                .clear_ip_transports();
+            Peer::bind_inner(builder, "voice", mode, None)
+                .await
+                .unwrap()
+        } else {
+            Peer::bind_room(key, "voice", mode).await.unwrap()
+        };
+        assert!(
+            peer.wait_online(Duration::from_secs(8)).await,
+            "{}",
+            peer.home_relay_status_summary()
+        );
+        assert_eq!(peer.relay_url().unwrap(), config["url"]);
+        let joined = family
+            .post(
+                "join",
+                json!({
+                    "channel_id":"voice", "endpoint_id":id, "addresses":[],
+                    "relay_url":config["url"], "capabilities":["iroh-relay-v1"]
+                }),
+            )
+            .await;
+        (peer, joined["session_id"].as_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn relay_only_pcm_resumes_after_grant_deadline_and_websocket_reconnect() {
+        let family = Family::start().await;
+        let (a, session_a) = assisted(&family, true).await;
+        let (b, session_b) = assisted(&family, true).await;
+        assert_eq!(
+            a.offer().ip_addrs().count() + b.offer().ip_addrs().count(),
+            0
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx2 = tx.clone();
+        let (left, right) = tokio::try_join!(
+            a.pair(
+                b.offer(),
+                move |_, pcm| {
+                    tx.send((0, pcm)).unwrap();
+                },
+                |_| {}
+            ),
+            b.pair(
+                a.offer(),
+                move |_, pcm| {
+                    tx2.send((1, pcm)).unwrap();
+                },
+                |_| {}
+            )
+        )
+        .unwrap();
+        left.handle.set_muted(false);
+        right.handle.set_muted(false);
+        for sample in [1234, 2345] {
+            if sample == 2345 {
+                // Move past the original 30-second grant and lease, renewing
+                // both sessions without ever requesting new credentials.
+                for _ in 0..2 {
+                    family.post("test-clock", json!({"advance":20})).await;
+                    for session in [&session_a, &session_b] {
+                        family.post("poll", json!({"session_id":session})).await;
+                    }
+                }
+                reconnect(&family, &a).await;
+            }
+            // Distinct samples prove resumed traffic, even with buffered PCM.
+            timeout(Duration::from_secs(8), async {
+                let mut received = [0, 0];
+                while received.iter().any(|&n| n < 5) {
+                    for call in [&left, &right] {
+                        call.handle.send_pcm(vec![sample; FRAME_SAMPLES]).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    while let Ok((side, pcm)) = rx.try_recv() {
+                        if pcm == vec![sample; FRAME_SAMPLES] {
+                            received[side] += 1;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(left.route(), Route::Relayed);
+            assert_eq!(right.route(), Route::Relayed);
+        }
+        drop((left, right));
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn local_peers_select_direct_with_relay_enabled() {
+        let family = Family::start().await;
+        let (a, _) = assisted(&family, false).await;
+        let (b, _) = assisted(&family, false).await;
+        let (left, right) = tokio::try_join!(
+            a.pair(b.offer(), |_, _| {}, |_| {}),
+            b.pair(a.offer(), |_, _| {}, |_| {})
+        )
+        .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while left.route() != Route::Direct || right.route() != Route::Direct {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop((left, right));
+        a.close().await;
+        b.close().await;
+    }
+
+    async fn reconnect(family: &Family, peer: &Peer) {
+        let id = peer.offer().id;
+        let key = id.to_string();
+        let before = family.post("test-clock", json!({})).await[&key]
+            .as_u64()
+            .unwrap();
+        assert!(family.relay.clients().disconnect(id, None));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let count = family.post("test-clock", json!({})).await[&key]
+                    .as_u64()
+                    .unwrap();
+                if count > before && peer.relay_url().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_reconnects_until_leave_then_sweeper_disconnects_and_denies() {
+        let family = Family::start().await;
+        let (peer, session) = assisted(&family, true).await;
+        family.post("poll", json!({"session_id":session})).await;
+        reconnect(&family, &peer).await;
+        family.post("leave", json!({"session_id":session})).await;
+        assert_revoked(&family, peer).await;
+    }
+
+    #[tokio::test]
+    async fn member_revocation_disconnects_active_relay_and_rejects_reconnect() {
+        let mut family = Family::start().await;
+        let invite = family.api("admin/invites", ADMIN, json!({})).await;
+        let member = family
+            .api(
+                "join",
+                ADMIN,
+                json!({"invite":invite["invite"],"name":"Listener"}),
+            )
+            .await;
+        family.member_token = member["token"].as_str().unwrap().to_owned();
+        let (peer, _) = assisted(&family, true).await;
+        family
+            .api(
+                "admin/revoke",
+                ADMIN,
+                json!({"member_id":member["member"]["id"]}),
+            )
+            .await;
+        assert_revoked(&family, peer).await;
+    }
+
+    async fn assert_revoked(family: &Family, peer: Peer) {
+        let id = peer.offer().id;
+        timeout(Duration::from_secs(8), async {
+            while !peer
+                .endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|r| r.auth_denied_reason().is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.relay_url(), None);
+        assert!(peer.offer().relay_urls().next().is_none());
+        assert!(!family.relay.clients().disconnect(id, None));
+        peer.close().await;
+    }
+
+    #[tokio::test]
+    async fn room_suspends_on_outage_recovers_on_network_change_and_stops_on_denial() {
+        use crate::p2p_room::{RoomConfig, spawn};
+        use tokio::{sync::mpsc, time::sleep};
+        async fn event(
+            rx: &mut mpsc::UnboundedReceiver<VoiceStatus>,
+            matches: fn(&VoiceStatus) -> bool,
+        ) {
+            timeout(Duration::from_secs(12), async {
+                while let Some(status) = rx.recv().await {
+                    if matches(&status) {
+                        return;
+                    }
+                    assert_ne!(status, VoiceStatus::Disconnected);
+                }
+                panic!("room ended");
+            })
+            .await
+            .unwrap();
+        }
+        let family = Family::start().await;
+        let start = || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let received = Arc::new(AtomicUsize::new(0));
+            let count = received.clone();
+            let handle = spawn(
+                RoomConfig {
+                    lifecycle: Default::default(),
+                    server: family.origin.clone(),
+                    token: ADMIN.into(),
+                    channel_id: "voice".into(),
+                },
+                move |_, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                },
+                move |status| {
+                    let _ = tx.send(status);
+                },
+            )
+            .unwrap();
+            (handle, rx, received)
+        };
+        let (a, mut a_events, _) = start();
+        let (b, mut b_events, received) = start();
+        let joined = |s: &VoiceStatus| matches!(s, VoiceStatus::PeerJoined(_));
+        let left = |s: &VoiceStatus| matches!(s, VoiceStatus::PeerLeft(_));
+        tokio::join!(event(&mut a_events, joined), event(&mut b_events, joined));
+        a.set_muted(false);
+        let speak = || async {
+            for _ in 0..30 {
+                a.send_pcm(vec![1234; FRAME_SAMPLES]).unwrap();
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        speak().await;
+        assert!(received.load(Ordering::SeqCst) > 0);
+        family.post("test-poll-fault", json!({"status":503})).await;
+        a.notify_network_change();
+        b.notify_network_change();
+        tokio::join!(event(&mut a_events, left), event(&mut b_events, left));
+        received.store(0, Ordering::SeqCst);
+        speak().await;
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+        family.post("test-poll-fault", json!({"status":0})).await;
+        a.notify_network_change();
+        b.notify_network_change();
+        tokio::join!(event(&mut a_events, joined), event(&mut b_events, joined));
+        speak().await;
+        assert!(received.load(Ordering::SeqCst) > 0);
+        family.post("test-poll-fault", json!({"status":401})).await;
+        let stopped = |s: &VoiceStatus| matches!(s, VoiceStatus::Disconnected);
+        tokio::join!(event(&mut a_events, stopped), event(&mut b_events, stopped));
+    }
 
     async fn peer(room: &str) -> Peer {
         Peer::bind(

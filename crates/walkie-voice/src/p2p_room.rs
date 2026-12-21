@@ -1,7 +1,6 @@
-//! Server-signaled direct mesh. HTTPS carries membership only;
-//! audio uses authenticated peer QUIC, with no media relay or fallback.
+//! Server-signaled mesh over peer-authenticated QUIC, direct or relayed.
 use super::*;
-use crate::p2p::{Call, Offer, Peer, Route};
+use crate::p2p::{Call, NetworkMode, Offer, Peer, Route, iroh};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::SocketAddr};
 use tokio::{
@@ -11,7 +10,7 @@ use tokio::{
 
 /// Reuse across joins from one app instance; independent clients use separate gates.
 #[derive(Clone, Default)]
-pub struct RoomLifecycle(Arc<tokio::sync::Mutex<()>>);
+pub struct RoomLifecycle(Arc<tokio::sync::Mutex<Option<Instant>>>);
 
 pub struct RoomConfig {
     pub lifecycle: RoomLifecycle,
@@ -26,6 +25,7 @@ struct Remote {
     identity: String,
     endpoint_id: String,
     addresses: Vec<String>,
+    relay_url: Option<String>,
     expires_at: u64,
 }
 #[derive(Deserialize)]
@@ -40,15 +40,80 @@ struct Snapshot {
 }
 #[derive(Serialize)]
 struct Join<'a> {
+    capabilities: [&'static str; 1],
     channel_id: &'a str,
     endpoint_id: String,
-    addresses: Vec<String>,
+    #[serde(flatten)]
+    routes: LocalRoutes,
 }
 #[derive(Serialize)]
-struct Poll<'a> {
-    session_id: &'a str,
-    addresses: Vec<String>,
+struct Poll {
+    session_id: String,
+    #[serde(flatten)]
+    routes: LocalRoutes,
 }
+#[derive(Serialize)]
+struct PollWithdraw {
+    session_id: String,
+    withdraw: bool,
+}
+
+#[derive(Default)]
+struct WithdrawalState {
+    withdrawn: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollAction {
+    Advertise,
+    Withdraw,
+    Skip,
+}
+
+impl WithdrawalState {
+    fn next_action(&mut self, empty_routes: bool) -> PollAction {
+        if empty_routes {
+            if self.withdrawn {
+                PollAction::Skip
+            } else {
+                PollAction::Withdraw
+            }
+        } else {
+            // Reset before awaiting the response: if the server accepts recovered
+            // routes and the response is lost, a subsequent route loss must withdraw.
+            self.withdrawn = false;
+            PollAction::Advertise
+        }
+    }
+
+    fn finish_withdraw(&mut self, succeeded: bool) {
+        if succeeded {
+            self.withdrawn = true;
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct LocalRoutes {
+    addresses: Vec<String>,
+    relay_url: Option<String>,
+}
+
+impl LocalRoutes {
+    fn current(peer: &Peer, allowed: &AllowedRelays) -> Self {
+        // One snapshot, with only connected relays, for both route types.
+        let offer = peer.offer();
+        Self {
+            addresses: addresses(&offer),
+            relay_url: allowed.advertised(&offer),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.addresses.is_empty() && self.relay_url.is_none()
+    }
+}
+
 #[derive(Serialize)]
 struct Leave<'a> {
     session_id: &'a str,
@@ -63,12 +128,17 @@ type Roster = Arc<Mutex<HashMap<String, Authorization>>>;
 struct Slot {
     generation: u64,
     remote: Remote,
+    offer: Offer,
     call: Option<Call>,
     pending: Option<AbortHandle>,
     attempts: u8,
     retry_at: Instant,
 }
 impl Slot {
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.retry_at = Instant::now();
+    }
     fn connected(&mut self, call: Call, muted: bool) {
         self.attempts = 0; // Consecutive failures, not lifetime connections.
         call.handle.set_muted(muted);
@@ -89,26 +159,52 @@ pub fn spawn(
     on_status: impl Fn(VoiceStatus) + Send + Sync + 'static,
 ) -> Result<VoiceHandle> {
     let base = server_url(&config)?;
+    let network_change = Arc::<tokio::sync::Notify>::default();
+    let changes = network_change.clone();
     let (pcm_tx, pcm_rx) = watch::channel(None);
     let (muted_tx, muted_rx) = watch::channel(true);
     let (stop_tx, stop_rx) = watch::channel(false);
     let pcm: PcmCallback = Arc::new(on_pcm);
     let status: StatusCallback = Arc::new(on_status);
-    std::thread::Builder::new().name("walkie-p2p-room".into()).spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-            Ok(runtime) => runtime,
-            Err(_) => { status(VoiceStatus::Error("Cannot start direct voice runtime".into())); return; }
-        };
-        runtime.block_on(async move {
-            status(VoiceStatus::Connecting);
-            if run(config, base, pcm_rx, muted_rx, stop_rx, pcm, status.clone()).await.is_err() {
-                // Never surface raw HTTP/QUIC errors (URLs and credentials).
-                status(VoiceStatus::Error("Direct voice stopped: signaling, authorization, or network failed; rejoin to retry".into()));
-            }
-            status(VoiceStatus::Disconnected);
-        });
-    })?;
+    std::thread::Builder::new()
+        .name("walkie-p2p-room".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    status(VoiceStatus::Error("Cannot start voice runtime".into()));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                status(VoiceStatus::Connecting);
+                if run(
+                    config,
+                    base,
+                    pcm_rx,
+                    muted_rx,
+                    stop_rx,
+                    changes,
+                    pcm,
+                    status.clone(),
+                )
+                .await
+                .is_err()
+                {
+                    // Never surface raw HTTP/QUIC errors (URLs and credentials).
+                    status(VoiceStatus::Error(
+                        "Voice stopped. Check your connection and room access, then rejoin.".into(),
+                    ));
+                }
+                status(VoiceStatus::Disconnected);
+            });
+        })?;
     Ok(VoiceHandle {
+        network_change,
         pcm: pcm_tx,
         muted: muted_tx,
         stop: stop_tx,
@@ -149,13 +245,13 @@ fn server_url(config: &RoomConfig) -> Result<url::Url> {
     Ok(url)
 }
 
-async fn request<T: Serialize>(
+async fn request<R: serde::de::DeserializeOwned, T: Serialize>(
     client: &reqwest::Client,
     base: &url::Url,
     token: &str,
     route: &str,
     body: &T,
-) -> Result<Snapshot> {
+) -> Result<R> {
     let mut response = client
         .post(base.join(route)?)
         .bearer_auth(token)
@@ -163,8 +259,14 @@ async fn request<T: Serialize>(
         .send()
         .await?
         .error_for_status()?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "unexpected HTTP status"
+    );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    // reqwest 0.12 can label a truncated TCP body as Decode. Only a
+    // complete body reaches serde_json, so read failures are transport I/O.
+    while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
         ensure!(
             bytes.len() + chunk.len() <= 16384,
             "oversized signaling response"
@@ -174,14 +276,124 @@ async fn request<T: Serialize>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn addresses(peer: &Peer) -> Vec<String> {
-    peer.offer()
-        .ip_addrs()
-        .filter(|a| !a.ip().is_unspecified() && !a.ip().is_multicast())
-        .take(8)
-        .map(ToString::to_string)
-        .collect()
+#[derive(Deserialize)]
+struct RelayList {
+    relays: Vec<RelayEntry>,
 }
+#[derive(Deserialize)]
+struct RelayEntry {
+    url: String,
+    quic_port: Option<u16>,
+    auth_token: Option<String>,
+}
+
+#[derive(Default)]
+struct AllowedRelays {
+    urls: HashSet<String>,
+    relative: Option<String>,
+}
+impl AllowedRelays {
+    fn advertised(&self, offer: &Offer) -> Option<String> {
+        let url = offer
+            .relay_urls()
+            .map(ToString::to_string)
+            .find(|url| self.urls.contains(url))?;
+        if self.relative.as_ref() == Some(&url) {
+            Some("/iroh/".into())
+        } else {
+            Some(url)
+        }
+    }
+}
+fn relay_mode(base: &url::Url, config: RelayList) -> Result<(NetworkMode, AllowedRelays)> {
+    let mut allowed = AllowedRelays::default();
+    ensure!(config.relays.len() <= 4, "too many relays");
+    let mut entries = Vec::new();
+    let mut require_v3 = false;
+    for entry in config.relays {
+        let relative = entry.url == "/iroh/";
+        let url = if relative {
+            base.join("/iroh/")?
+        } else {
+            url::Url::parse(&entry.url)?
+        };
+        let loopback = |u: &url::Url| {
+            u.host_str().is_some_and(|s| {
+                s.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            })
+        };
+        ensure!(
+            entry.url.len() <= 256
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && entry.quic_port != Some(0)
+                && (url.scheme() == "https"
+                    || (url.scheme() == "http" && loopback(base) && loopback(&url))),
+            "invalid relay configuration"
+        );
+        let mut relay = iroh::RelayConfig::new(
+            url.into(),
+            entry.quic_port.map(iroh_relay::RelayQuicConfig::new),
+        );
+        let canonical = relay.url.to_string();
+        ensure!(allowed.urls.insert(canonical.clone()), "duplicate relay");
+        if relative {
+            allowed.relative = Some(canonical);
+        }
+        if let Some(token) = entry.auth_token {
+            ensure!(
+                !token.is_empty() && token.len() <= 512,
+                "invalid relay credential"
+            );
+            relay = relay.with_auth_token(token);
+            // An origin-less embedded server cannot sign a configured URL.
+            require_v3 |= !relative;
+        }
+        entries.push(relay);
+    }
+    let mode = if entries.is_empty() {
+        NetworkMode::DirectOnly
+    } else {
+        NetworkMode::RelayAssisted {
+            relay_map: entries.into_iter().collect(),
+            require_v3,
+        }
+    };
+    Ok((mode, allowed))
+}
+
+fn valid_addr(addr: &SocketAddr) -> bool {
+    use std::net::IpAddr;
+    addr.port() != 0
+        && !addr.ip().is_unspecified()
+        && !addr.ip().is_multicast()
+        && match addr.ip() {
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+        }
+}
+fn addresses(offer: &Offer) -> Vec<String> {
+    use std::net::IpAddr;
+    let mut list: Vec<_> = offer.ip_addrs().copied().filter(valid_addr).collect();
+    if offer.relay_urls().next().is_some() || list.iter().any(|a| !a.ip().is_loopback()) {
+        list.retain(|a| !a.ip().is_loopback());
+    }
+    list.sort_by_key(|a| {
+        let private = match a.ip() {
+            IpAddr::V4(ip) => ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _]),
+            IpAddr::V6(ip) => ip.is_unique_local(),
+        };
+        (private, *a)
+    });
+    list.dedup();
+    list.iter().take(8).map(ToString::to_string).collect()
+}
+
 fn hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
@@ -195,29 +407,40 @@ fn identity(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
-fn offer(remote: &Remote) -> Result<Offer> {
+fn offer(remote: &Remote, allowed: &AllowedRelays) -> Result<Offer> {
     ensure!(
         hex(&remote.endpoint_id, 64) && hex(&remote.session_id, 32) && identity(&remote.identity),
         "invalid peer identity"
     );
     ensure!(
-        !remote.addresses.is_empty() && remote.addresses.len() <= 8,
+        (!remote.addresses.is_empty() || remote.relay_url.is_some()) && remote.addresses.len() <= 8,
         "invalid peer addresses"
     );
     let mut offer = Offer::new(remote.endpoint_id.parse()?);
+    if let Some(url) = &remote.relay_url {
+        let url = if url == "/iroh/" {
+            allowed
+                .relative
+                .as_ref()
+                .context("unknown relative relay")?
+        } else {
+            url
+        };
+        ensure!(allowed.urls.contains(url), "unlisted peer relay");
+        offer = offer.with_relay_url(url.parse()?);
+    }
     for value in &remote.addresses {
         ensure!(value.len() <= 64, "invalid peer address");
         let addr: SocketAddr = value.parse()?;
-        ensure!(
-            addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
-            "invalid peer address"
-        );
+        ensure!(valid_addr(&addr), "invalid peer address");
         offer = offer.with_ip_addr(addr);
     }
     Ok(offer)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_snapshot(
+    allowed: &AllowedRelays,
     snapshot: Snapshot,
     own: &str,
     channel: &str,
@@ -238,15 +461,18 @@ fn apply_snapshot(
         "invalid signaling lease or room size"
     );
     let mut next = HashMap::new();
+    let mut offers = HashMap::new();
     let mut endpoints = HashSet::new();
     let mut identities = HashSet::new();
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let next_generation = || GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for remote in &snapshot.peers {
-        offer(remote)?;
+        let previous = offers.insert(remote.session_id.clone(), offer(remote, allowed)?);
         ensure!(
             remote.session_id != own
                 && endpoints.insert(remote.endpoint_id.clone())
                 && identities.insert(remote.identity.clone())
-                && !next.contains_key(&remote.session_id),
+                && previous.is_none(),
             "duplicate signaling peer"
         );
         let ttl = remote
@@ -257,7 +483,6 @@ fn apply_snapshot(
         if until <= Instant::now() {
             continue;
         }
-        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = roster
             .lock()
             .unwrap()
@@ -268,7 +493,7 @@ fn apply_snapshot(
                     && auth.until > Instant::now()
             })
             .map(|auth| auth.generation)
-            .unwrap_or_else(|| GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            .unwrap_or_else(next_generation);
         next.insert(
             remote.session_id.clone(),
             Authorization {
@@ -297,6 +522,9 @@ fn apply_snapshot(
         if !roster.lock().unwrap().contains_key(&remote.session_id) {
             continue;
         }
+        let candidate = offers
+            .remove(&remote.session_id)
+            .context("missing peer offer")?;
         let slot = slots
             .entry(remote.session_id.clone())
             .or_insert_with(|| Slot {
@@ -307,11 +535,28 @@ fn apply_snapshot(
                     .unwrap()
                     .generation,
                 remote: remote.clone(),
+                offer: candidate.clone(),
                 call: None,
                 pending: None,
                 attempts: 0,
                 retry_at: Instant::now(),
             });
+        if slot.offer != candidate {
+            if let Some(task) = &slot.pending {
+                // Invalidate even a successful result already queued in the
+                // JoinSet. Keep the handle until join confirms deregistration.
+                slot.generation = next_generation();
+                roster
+                    .lock()
+                    .unwrap()
+                    .get_mut(&remote.session_id)
+                    .unwrap()
+                    .generation = slot.generation;
+                task.abort();
+            }
+            slot.reset();
+            slot.offer = candidate;
+        }
         slot.remote = remote;
     }
     Ok(started + Duration::from_secs(30))
@@ -321,7 +566,7 @@ fn schedule(
     peer: &Arc<Peer>,
     roster: &Roster,
     slots: &mut HashMap<String, Slot>,
-    tasks: &mut JoinSet<(String, u64, Result<Call>)>,
+    tasks: &mut JoinSet<PairResult>,
     pcm: &PcmCallback,
     status: &StatusCallback,
 ) -> Result<()> {
@@ -341,7 +586,7 @@ fn schedule(
         {
             continue;
         }
-        let remote_offer = offer(&slot.remote)?;
+        let remote_offer = slot.offer.clone();
         slot.attempts += 1;
         let expected = slot.generation;
         let (peer, id, roster, pcm, status) = (
@@ -392,6 +637,66 @@ fn schedule(
     Ok(())
 }
 
+type PairResult = (String, u64, Result<Call>);
+
+fn finish_pair(
+    slots: &mut HashMap<String, Slot>,
+    result: Result<(tokio::task::Id, PairResult), tokio::task::JoinError>,
+    muted: bool,
+    status: &StatusCallback,
+) {
+    let task_id = match &result {
+        Ok((id, _)) => *id,
+        Err(error) => error.id(),
+    };
+    for slot in slots.values_mut() {
+        if slot
+            .pending
+            .as_ref()
+            .is_some_and(|task| task.id() == task_id)
+        {
+            slot.pending = None;
+        }
+    }
+    if let Ok((_, (id, expected, result))) = result
+        && let Some(slot) = slots
+            .get_mut(&id)
+            .filter(|slot| slot.generation == expected)
+    {
+        match result {
+            Ok(call) => {
+                slot.connected(call, muted);
+            }
+            Err(_) => {
+                log::warn!("voice pairing failed on attempt {}", slot.attempts);
+                slot.retry_at = Instant::now() + Duration::from_secs(2);
+                if slot.attempts >= 3 {
+                    status(VoiceStatus::Error("Voice peer unreachable after three attempts. Check connectivity or rejoin.".into()));
+                }
+            }
+        }
+    }
+}
+
+fn suspend(roster: &Roster, slots: &mut HashMap<String, Slot>, status: &StatusCallback) {
+    // Revoke callbacks before cancelling pending pairs and dropping live calls.
+    roster.lock().unwrap().clear();
+    for (_, slot) in slots.drain() {
+        status(VoiceStatus::PeerLeft(slot.remote.identity.clone()));
+    }
+}
+
+fn transient(error: &anyhow::Error) -> bool {
+    error.is::<std::io::Error>()
+        || error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_timeout()
+                || e.is_connect()
+                || e.is_body()
+                || (e.is_request() && e.status().is_none())
+                || e.status().is_some_and(|s| s.is_server_error())
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     config: RoomConfig,
@@ -399,6 +704,7 @@ async fn run(
     mut pcm: watch::Receiver<Option<bytes::Bytes>>,
     mut muted: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
+    network_change: Arc<tokio::sync::Notify>,
     callback: PcmCallback,
     status: StatusCallback,
 ) -> Result<()> {
@@ -406,20 +712,45 @@ async fn run(
         return Ok(());
     }
     let lifecycle = config.lifecycle.clone();
-    let _handoff = tokio::select! {
+    let mut handoff = tokio::select! {
         _ = stop.changed() => return Ok(()),
         guard = lifecycle.0.lock() => guard,
     };
     if *stop.borrow() {
         return Ok(());
     }
+    if let Some(deadline) = *handoff {
+        tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            _ = tokio::time::sleep_until(deadline) => *handoff = None,
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let key = iroh::SecretKey::generate();
+    let endpoint_id = key.public().to_string();
+    let body = serde_json::json!({"channel_id":config.channel_id,"endpoint_id":endpoint_id});
+    let response = tokio::select! {
+        _ = stop.changed() => return Ok(()),
+        result = request::<RelayList, _>(
+            &client, &base, &config.token, "api/voice/p2p/relay-config", &body
+        ) => result,
+    };
+    let (mode, allowed) = match response {
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            (NetworkMode::DirectOnly, AllowedRelays::default())
+        }
+        other => relay_mode(&base, other?)?,
+    };
+    let assisted = matches!(mode, NetworkMode::RelayAssisted { .. });
     let peer = tokio::select! {
         _ = stop.changed() => return Ok(()),
-        result = Peer::bind_room("0.0.0.0:0".parse()?, &config.channel_id) => Arc::new(result?),
+        result = Peer::bind_room(key, &config.channel_id, mode) => Arc::new(result?),
     };
     let roster = Roster::default();
     let mut slots = HashMap::<String, Slot>::new();
@@ -428,22 +759,44 @@ async fn run(
     let mut session = String::new();
     let mut release_after = Instant::now();
     let result: Result<()> = async {
-        // Interface discovery is asynchronous; do not register an empty offer.
-        let discovery = Instant::now() + Duration::from_secs(4);
-        while addresses(&peer).is_empty() {
-            ensure!(Instant::now() < discovery, "no direct interface available");
-            tokio::select! { _ = stop.changed() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
+        let discovery = Instant::now() + Duration::from_secs(if assisted { 10 } else { 4 });
+        if assisted {
+            tokio::select! {
+                _ = stop.changed() => return Ok(()),
+                online = peer.wait_online(Duration::from_secs(5)) => {
+                    if !online {
+                        log::warn!("relay startup pending: {}", peer.home_relay_status_summary());
+                    }
+                }
+            }
+        }
+        let mut local = LocalRoutes::current(&peer, &allowed);
+        while local.is_empty() {
+            ensure!(Instant::now() < discovery, "no voice routes available");
+            tokio::select! {
+                _ = stop.changed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    local = LocalRoutes::current(&peer, &allowed);
+                }
+            }
         }
         let started = Instant::now();
-        let join_body = Join { channel_id: &config.channel_id, endpoint_id: peer.offer().id.to_string(), addresses: addresses(&peer) };
+        log::info!("joining voice with {} IP candidates, {}", local.addresses.len(), peer.home_relay_status_summary());
+        let join_body = Join {
+            channel_id: &config.channel_id,
+            endpoint_id,
+            routes: local.clone(),
+            capabilities: ["iroh-relay-v1"],
+        };
         release_after = started + Duration::from_secs(34);
-        let joined = tokio::select! {
+        let joined: Snapshot = tokio::select! {
             _ = stop.changed() => return Ok(()),
             result = request(&client, &base, &config.token, "api/voice/p2p/join", &join_body) => result?,
         };
         ensure!(hex(&joined.session_id, 32), "invalid session id");
         session = joined.session_id.clone();
-        let mut lease = apply_snapshot(joined, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
+        let mut lease = apply_snapshot(&allowed, joined, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
+        let mut withdrawal = WithdrawalState::default();
         status(VoiceStatus::Connected);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -461,32 +814,82 @@ async fn run(
                         keep
                     });
                 },
+                _ = network_change.notified() => {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = peer.network_change() => {}
+                    }
+                    for slot in slots.values_mut() { slot.reset(); }
+                    tick.reset_immediately();
+                },
                 _ = tick.tick(), if polls.is_empty() => {
-                    let (client, base, token, id, advertised) = (client.clone(), base.clone(), config.token.clone(), session.clone(), addresses(&peer));
+                    let current = LocalRoutes::current(&peer, &allowed);
+                    if current != local {
+                        for slot in slots.values_mut() { slot.reset(); }
+                        log::info!("voice routes changed: {} IP candidates, {}",
+                            current.addresses.len(), peer.home_relay_status_summary());
+                        local = current;
+                    }
+                    match withdrawal.next_action(local.is_empty()) {
+                        PollAction::Skip => {
+                            suspend(&roster, &mut slots, &status);
+                            pairs.abort_all();
+                            continue;
+                        }
+                        PollAction::Withdraw => {
+                            // Clear stale relay/address offers on the server without
+                            // extending the lease until a usable route returns.
+                            suspend(&roster, &mut slots, &status);
+                            pairs.abort_all();
+                            let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
+                            let body = PollWithdraw { session_id: session.clone(), withdraw: true };
+                            polls.spawn(async move {
+                                let started = Instant::now();
+                                let response = request::<Snapshot, _>(
+                                    &client, &base, &token, "api/voice/p2p/poll", &body
+                                ).await;
+                                (started, true, response)
+                            });
+                            continue;
+                        }
+                        PollAction::Advertise => {}
+                    }
+                    let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
+                    let body = Poll { session_id: session.clone(), routes: local.clone() };
                     release_after = Instant::now() + Duration::from_secs(34);
                     polls.spawn(async move {
                         let started = Instant::now();
-                        (started, request(&client, &base, &token, "api/voice/p2p/poll", &Poll { session_id: &id, addresses: advertised }).await)
+                        let response = request::<Snapshot, _>(
+                            &client, &base, &token, "api/voice/p2p/poll", &body
+                        ).await;
+                        (started, false, response)
                     });
                 },
                 Some(result) = polls.join_next(), if !polls.is_empty() => {
-                    let (started, snapshot) = result?;
-                    // Fail closed on the first network/auth error, not stale audio
-                    // for the rest of a lease. Leaving/rejoining retries explicitly.
-                    lease = apply_snapshot(snapshot?, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
-                },
-                Some(result) = pairs.join_next(), if !pairs.is_empty() => {
-                    if let Ok((id, expected, result)) = result
-                        && let Some(slot) = slots.get_mut(&id).filter(|slot| slot.generation == expected) {
-                            slot.pending = None;
-                            match result {
-                                Ok(call) => { slot.connected(call, *muted.borrow()); },
-                                Err(_) => {
-                                    slot.retry_at = Instant::now() + Duration::from_secs(2);
-                                    if slot.attempts >= 3 { status(VoiceStatus::Error("Direct peer unreachable after three attempts; check network reachability and rejoin".into())); }
-                                }
+                    let (started, is_withdraw, snapshot) = result?;
+                    ensure!(Instant::now() < lease, "signaling lease expired");
+                    match snapshot {
+                        Ok(_) if is_withdraw => withdrawal.finish_withdraw(true),
+                        Ok(snapshot) => {
+                            lease = apply_snapshot(
+                                &allowed, snapshot, &session, &config.channel_id, started,
+                                &roster, &mut slots, &status
+                            )?;
+                        }
+                        Err(error) if transient(&error) => {
+                            if is_withdraw {
+                                withdrawal.finish_withdraw(false);
                             }
+                            log::warn!("voice signaling unavailable, suspending media");
+                            suspend(&roster, &mut slots, &status);
+                            pairs.abort_all();
+                            pcm.borrow_and_update();
+                        }
+                        Err(error) => return Err(error),
                     }
+                },
+                Some(result) = pairs.join_next_with_id(), if !pairs.is_empty() => {
+                    finish_pair(&mut slots, result, *muted.borrow(), &status);
                 },
                 changed = muted.changed() => {
                     if changed.is_err() { break; }
@@ -532,7 +935,8 @@ async fn run(
     if !released {
         // A lost join/leave response can leave a server slot alive. Keep the
         // per-app handoff gate until its last possible lease has expired.
-        tokio::time::sleep_until(release_after).await;
+        // Defer the next join instead of delaying the current UI teardown.
+        *handoff = Some(release_after);
     }
     result
 }
@@ -570,13 +974,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_body_is_transient_but_complete_invalid_bodies_are_terminal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let client = reqwest::Client::new();
+        for (length, body, retry) in [
+            (50, "{".into(), true),
+            (1, "{".into(), false),
+            (2, "{}".into(), false),
+            (16385, " ".repeat(16385), false),
+        ] {
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let payload = serde_json::json!({});
+            let (_, result) = tokio::join!(
+                server,
+                request::<Snapshot, _>(&client, &base, "token", "poll", &payload)
+            );
+            let Err(error) = result else {
+                panic!("accepted invalid snapshot")
+            };
+            assert_eq!(transient(&error), retry, "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_offer_replaces_stalled_pair_and_preserves_live_call() {
+        let a = Peer::bind_room_direct("127.0.0.1:0".parse().unwrap(), "voice")
+            .await
+            .unwrap();
+        let b = Peer::bind_room_direct("127.0.0.1:0".parse().unwrap(), "voice")
+            .await
+            .unwrap();
+        let (a, b) = if a.offer().id.as_bytes() < b.offer().id.as_bytes() {
+            (Arc::new(a), b)
+        } else {
+            (Arc::new(b), a)
+        };
+        let roster = Roster::default();
+        let mut slots = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let callback: PcmCallback = Arc::new(|_, _| {});
+        let status: StatusCallback = Arc::new(|_| {});
+        let id = "b".repeat(32);
+        let apply = |addresses, slots: &mut HashMap<String, Slot>| {
+            let mut state = snapshot();
+            state.peers[0].endpoint_id = b.offer().id.to_string();
+            state.peers[0].addresses = addresses;
+            let own = state.session_id.clone();
+            apply_snapshot(
+                &AllowedRelays::default(),
+                state,
+                &own,
+                "voice",
+                Instant::now(),
+                &roster,
+                slots,
+                &status,
+            )
+            .unwrap();
+        };
+        let stalled = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let obsolete = vec![stalled.local_addr().unwrap().to_string()];
+        apply(obsolete.clone(), &mut slots);
+        schedule(&a, &roster, &mut slots, &mut tasks, &callback, &status).unwrap();
+        let old = slots[&id].generation;
+        // An actual QUIC packet confirms the first attempt has registered.
+        tokio::time::timeout(Duration::from_secs(3), stalled.recv(&mut [0; 1500]))
+            .await
+            .unwrap()
+            .unwrap();
+        apply(addresses(&b.offer()), &mut slots);
+        assert_ne!(slots[&id].generation, old);
+        let incoming = tokio::time::timeout(Duration::from_secs(6), async {
+            let cancelled = tasks.join_next_with_id().await.unwrap();
+            assert!(matches!(&cancelled, Err(e) if e.is_cancelled()));
+            finish_pair(&mut slots, cancelled, false, &status);
+            schedule(&a, &roster, &mut slots, &mut tasks, &callback, &status).unwrap();
+            let (result, incoming) = tokio::join!(
+                tasks.join_next_with_id(),
+                b.pair(a.offer(), |_, _| {}, |_| {})
+            );
+            finish_pair(&mut slots, result.unwrap(), false, &status);
+            incoming.unwrap()
+        })
+        .await
+        .unwrap();
+        let generation = slots[&id].generation;
+        apply(obsolete, &mut slots);
+        assert_eq!(slots[&id].generation, generation);
+        assert_ne!(slots[&id].call.as_ref().unwrap().route(), Route::Closed);
+        drop((slots, incoming));
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
     async fn successful_reconnections_do_not_exhaust_retry_budget() {
         let a = Arc::new(
-            Peer::bind_room("127.0.0.1:0".parse().unwrap(), "voice")
+            Peer::bind_room_direct("127.0.0.1:0".parse().unwrap(), "voice")
                 .await
                 .unwrap(),
         );
-        let b = Peer::bind_room("127.0.0.1:0".parse().unwrap(), "voice")
+        let b = Peer::bind_room_direct("127.0.0.1:0".parse().unwrap(), "voice")
             .await
             .unwrap();
         let roster = Roster::default();
@@ -586,9 +1098,10 @@ mod tests {
         let status: StatusCallback = Arc::new(|_| {});
         let mut state = snapshot();
         state.peers[0].endpoint_id = b.offer().id.to_string();
-        state.peers[0].addresses = addresses(&b);
+        state.peers[0].addresses = addresses(&b.offer());
         let own = state.session_id.clone();
         apply_snapshot(
+            &AllowedRelays::default(),
             state,
             &own,
             "voice",
@@ -607,7 +1120,7 @@ mod tests {
             let slot = slots.get_mut(&id).unwrap();
             slot.pending = None;
             slot.connected(call.unwrap(), false);
-            assert!(!slot.call.as_ref().unwrap().handle.muted.borrow().clone());
+            assert!(!*slot.call.as_ref().unwrap().handle.muted.borrow());
             drop(incoming.unwrap());
             slot.call = None;
         }
@@ -628,10 +1141,81 @@ mod tests {
                 identity: "member-456".into(),
                 endpoint_id: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
                     .into(),
+                relay_url: None,
                 addresses: vec!["127.0.0.1:12345".into()],
                 expires_at: 1030,
             }],
         }
+    }
+
+    #[test]
+    fn peer_relays_must_be_configured_and_relative_paths_stay_on_origin() {
+        let base = url::Url::parse("https://family.example/subpath/").unwrap();
+        let config = |url: &str| RelayList {
+            relays: vec![RelayEntry {
+                url: url.to_owned(),
+                quic_port: None,
+                auth_token: Some("secret".into()),
+            }],
+        };
+        for invalid in [
+            "http://127.0.0.1/",
+            "//evil.example/iroh/",
+            "https://user@evil.example",
+            "https://evil.example/?token=x",
+            "/other/",
+        ] {
+            assert!(relay_mode(&base, config(invalid)).is_err());
+        }
+        let (_, allowed) = relay_mode(&base, config("/iroh/")).unwrap();
+        let mut remote = snapshot().peers.remove(0);
+        remote.relay_url = Some("https://evil.example/iroh/".into());
+        assert!(offer(&remote, &allowed).is_err());
+        remote.addresses.clear();
+        assert!(offer(&remote, &allowed).is_err());
+        remote.relay_url = Some("/iroh/".into());
+        let candidate = offer(&remote, &allowed).unwrap();
+        assert_eq!(
+            candidate.relay_urls().next().unwrap().as_str(),
+            "https://family.example/iroh/"
+        );
+        assert_eq!(candidate.ip_addrs().count(), 0);
+        assert!(offer(&remote, &AllowedRelays::default()).is_err());
+    }
+
+    #[test]
+    fn changed_offers_reset_retries_and_suspension_invalidates_generations() {
+        let roster = Roster::default();
+        let mut slots = HashMap::new();
+        let status: StatusCallback = Arc::new(|_| {});
+        let own = "a".repeat(32);
+        let id = "b".repeat(32);
+        let apply = |state, slots: &mut HashMap<String, Slot>| {
+            apply_snapshot(
+                &AllowedRelays::default(),
+                state,
+                &own,
+                "voice",
+                Instant::now(),
+                &roster,
+                slots,
+                &status,
+            )
+            .unwrap()
+        };
+        apply(snapshot(), &mut slots);
+        let original = slots[&id].generation;
+        slots.get_mut(&id).unwrap().attempts = 3;
+        apply(snapshot(), &mut slots);
+        assert_eq!(slots[&id].attempts, 3);
+        let mut moved = snapshot();
+        moved.peers[0].addresses = vec!["[::1]:5555".into()];
+        apply(moved, &mut slots);
+        assert_eq!(slots[&id].attempts, 0);
+        suspend(&roster, &mut slots, &status);
+        assert!(slots.is_empty() && roster.lock().unwrap().is_empty());
+        apply(snapshot(), &mut slots);
+        assert_ne!(slots[&id].generation, original);
     }
 
     #[test]
@@ -676,6 +1260,7 @@ mod tests {
         let remote = "b".repeat(32);
         let started = Instant::now();
         apply_snapshot(
+            &AllowedRelays::default(),
             snapshot(),
             &own,
             "voice",
@@ -688,6 +1273,7 @@ mod tests {
         let first = roster.lock().unwrap()[&remote].generation;
         assert_eq!(slots[&remote].generation, first);
         apply_snapshot(
+            &AllowedRelays::default(),
             snapshot(),
             &own,
             "voice",
@@ -701,7 +1287,14 @@ mod tests {
         let mut departed = snapshot();
         departed.peers.clear();
         apply_snapshot(
-            departed, &own, "voice", started, &roster, &mut slots, &status,
+            &AllowedRelays::default(),
+            departed,
+            &own,
+            "voice",
+            started,
+            &roster,
+            &mut slots,
+            &status,
         )
         .unwrap();
         assert!(roster.lock().unwrap().is_empty());
@@ -711,6 +1304,7 @@ mod tests {
             vec![VoiceStatus::PeerLeft("member-456".into())]
         );
         apply_snapshot(
+            &AllowedRelays::default(),
             snapshot(),
             &own,
             "voice",
@@ -733,13 +1327,30 @@ mod tests {
         let mut expired = snapshot();
         expired.peers[0].expires_at = 1000;
         apply_snapshot(
-            expired, &own, "voice", started, &roster, &mut slots, &status,
+            &AllowedRelays::default(),
+            expired,
+            &own,
+            "voice",
+            started,
+            &roster,
+            &mut slots,
+            &status,
         )
         .unwrap();
         assert!(roster.lock().unwrap().is_empty());
         let mut short = snapshot();
         short.peers[0].expires_at = 1005;
-        apply_snapshot(short, &own, "voice", started, &roster, &mut slots, &status).unwrap();
+        apply_snapshot(
+            &AllowedRelays::default(),
+            short,
+            &own,
+            "voice",
+            started,
+            &roster,
+            &mut slots,
+            &status,
+        )
+        .unwrap();
         assert_eq!(
             roster.lock().unwrap()[&"b".repeat(32)].until,
             started + Duration::from_secs(5)
@@ -748,7 +1359,14 @@ mod tests {
         excessive.lease_seconds = 3600;
         assert!(
             apply_snapshot(
-                excessive, &own, "voice", started, &roster, &mut slots, &status
+                &AllowedRelays::default(),
+                excessive,
+                &own,
+                "voice",
+                started,
+                &roster,
+                &mut slots,
+                &status
             )
             .is_err()
         );
@@ -756,7 +1374,14 @@ mod tests {
         wrong_room.room_id = "other".into();
         assert!(
             apply_snapshot(
-                wrong_room, &own, "voice", started, &roster, &mut slots, &status
+                &AllowedRelays::default(),
+                wrong_room,
+                &own,
+                "voice",
+                started,
+                &roster,
+                &mut slots,
+                &status
             )
             .is_err()
         );
@@ -764,9 +1389,30 @@ mod tests {
         duplicate.peers.push(duplicate.peers[0].clone());
         assert!(
             apply_snapshot(
-                duplicate, &own, "voice", started, &roster, &mut slots, &status
+                &AllowedRelays::default(),
+                duplicate,
+                &own,
+                "voice",
+                started,
+                &roster,
+                &mut slots,
+                &status
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn withdrawal_rearms_before_recovery_response_even_if_response_is_lost() {
+        let mut state = WithdrawalState::default();
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
+        state.finish_withdraw(false);
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
+        state.finish_withdraw(true);
+        assert_eq!(state.next_action(true), PollAction::Skip);
+        // Recovery poll starts, then its response is lost before arrival.
+        assert_eq!(state.next_action(false), PollAction::Advertise);
+        // Losing routes again must still withdraw the server-accepted offer.
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
     }
 }

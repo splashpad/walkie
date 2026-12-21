@@ -1,11 +1,24 @@
+FROM rust:1.95-alpine AS builder
+RUN apk add --no-cache musl-dev pkgconfig gcc make cmake g++
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/walkie-client/Cargo.toml crates/walkie-client/Cargo.toml
+COPY crates/walkie-voice/Cargo.toml crates/walkie-voice/Cargo.toml
+COPY crates/walkie-client/src crates/walkie-client/src
+COPY crates/walkie-voice/src crates/walkie-voice/src
+COPY crates/walkie-voice/examples crates/walkie-voice/examples
+COPY crates/walkie-relay crates/walkie-relay
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p walkie-relay && cp target/release/walkie-relay /walkie-relay
+
 FROM python:3.13-alpine
-RUN addgroup -S walkie && adduser -S -G walkie walkie && mkdir /data && chown walkie:walkie /data
+RUN addgroup -S -g 1000 walkie && adduser -S -u 1000 -G walkie walkie && mkdir /data && chown walkie:walkie /data
 WORKDIR /app
-COPY --chmod=644 server/walkie_server.py /app/walkie_server.py
-COPY --chmod=644 server/invite_words.py /app/invite_words.py
-COPY --chmod=644 server/admin_auth.py /app/admin_auth.py
+COPY --from=builder /walkie-relay /usr/local/bin/walkie-relay
+COPY --chmod=644 server/*.py /app/
 COPY --chmod=755 server/web /app/web
 USER walkie
-ENV WALKIE_HOST=0.0.0.0 WALKIE_PORT=8787 WALKIE_DB=/data/walkie.sqlite3
+ENV PYTHONDONTWRITEBYTECODE=1 WALKIE_HOST=0.0.0.0 WALKIE_PORT=8787 WALKIE_DB=/data/walkie.sqlite3 WALKIE_SPAWN_PYTHON=1
 EXPOSE 8787
-CMD ["python", "/app/walkie_server.py"]
+CMD ["/usr/local/bin/walkie-relay"]

@@ -1,0 +1,27 @@
+[package]
+name = "walkie-relay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+iroh-relay = { version = "=1.6.0", features = ["server"] }
+iroh-base = "=1.6.0"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+getrandom = "0.4"
+libc = "0.2"
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+iroh-dns = "1"

@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// Direct peer transport: the only voice transport.
+/// Peer-authenticated QUIC transport.
 pub mod p2p;
 pub mod p2p_room;
 
@@ -35,12 +35,16 @@ type StatusCallback = Arc<dyn Fn(VoiceStatus) + Send + Sync>;
 /// A latest-frame slot, not an unbounded audio backlog. Clone for a capture thread.
 #[derive(Clone)]
 pub struct VoiceHandle {
+    network_change: Arc<tokio::sync::Notify>,
     pcm: watch::Sender<Option<bytes::Bytes>>,
     stop: watch::Sender<bool>,
     muted: watch::Sender<bool>,
     activity: Arc<Mutex<Option<std::time::Instant>>>,
 }
 impl VoiceHandle {
+    pub fn notify_network_change(&self) {
+        self.network_change.notify_one();
+    }
     /// Exactly 20 ms mono signed PCM. Capture should call this only while PTT is held.
     /// A newer frame replaces an unsent older frame under congestion.
     pub fn send_pcm(&self, pcm: Vec<i16>) -> Result<()> {
@@ -120,8 +124,11 @@ fn decode(wire: &[u8]) -> Option<Vec<i16>> {
     }
     Some(
         wire[8..]
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect(),
     )
 }
@@ -132,6 +139,7 @@ fn decode(wire: &[u8]) -> Option<Vec<i16>> {
 #[derive(Default)]
 struct PeerClock {
     minimum_age: Option<i128>,
+    stale: Option<(u128, i128, usize)>,
     last_timestamp: Option<u64>,
 }
 impl PeerClock {
@@ -147,7 +155,22 @@ impl PeerClock {
         let age = i128::from(local_ms) - i128::from(timestamp);
         let minimum = self.minimum_age.get_or_insert(age);
         *minimum = (*minimum).min(age);
-        elapsed_ms >= 150 && age - *minimum <= 500
+        if age - *minimum > 500 {
+            // Require a steady run of arrivals over real receiver time. A burst
+            // drained from a queue cannot by itself establish a slower route.
+            let (start, baseline, count) = self.stale.get_or_insert((elapsed_ms, age, 0));
+            if elapsed_ms - *start > 600 || (age - *baseline).abs() > 100 {
+                self.stale = Some((elapsed_ms, age, 1));
+                return false;
+            }
+            *count += 1;
+            if *count < 6 || elapsed_ms - *start < 100 {
+                return false;
+            }
+            *minimum = age;
+        }
+        self.stale = None;
+        elapsed_ms >= 150
     }
 }
 async fn receive(
@@ -205,6 +228,28 @@ mod tests {
             assert!(clock.accept(&frame(20_740), local(20_740), 740));
             assert!(!clock.accept(&frame(20_740), local(20_740), 741));
         }
+    }
+    #[test]
+    fn clock_recovers_after_latency_step_but_not_burst_or_replay() {
+        let mut clock = PeerClock::default();
+        let mut check = |timestamp: u64, now: u64| {
+            let mut frame = [0; 648];
+            frame[..8].copy_from_slice(&timestamp.to_le_bytes());
+            clock.accept(&frame, now + 5000, now.into())
+        };
+        assert!(check(200, 205));
+        for t in (220..440).step_by(20) {
+            assert!(!check(t, 1100));
+        }
+        assert!(!check(440, 1100));
+        assert!(check(1200, 1205));
+        for t in (1220..1320).step_by(20) {
+            assert!(!check(t, t + 600));
+        }
+        assert!(check(1320, 1920));
+        assert!(!check(1320, 1921));
+        assert!(!check(1300, 1922));
+        assert!(check(1340, 1940));
     }
     #[tokio::test]
     async fn moq_group_roundtrip() {
