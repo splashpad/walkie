@@ -39,17 +39,23 @@ flowchart LR
         Core --> Voice[Rust MoQ client]
         Audio[Android microphone and speaker] <--> Voice
     end
-    Core <-->|HTTPS JSON: chat, membership, invites| Caddy[Caddy reverse proxy]
-    Caddy <--> API[Python API]
+    Core <-->|HTTPS chat, membership and invitations| Proxy[HTTPS reverse proxy]
+    Voice <-->|HTTPS signaling and relay grants| Proxy
+    Proxy <-->|HTTP| Edge[Rust walkie-relay gateway]
+    Edge <-->|Loopback API and relay authorization| API[Python API]
     API <--> DB[(SQLite)]
-    API <-->|Expiring authenticated peer discovery| Core
-    Voice <-->|Direct authenticated QUIC / MoQ| Other[Other approved clients]
+    Voice <-->|Preferred direct QUIC / MoQ| Other[Other approved clients]
+    Voice <-->|Encrypted fallback over WSS| Proxy
+    Other <-->|Encrypted fallback over WSS| Proxy
+    Proxy <-->|WebSocket upgrade| Edge
+    Edge <--> Relay[Embedded iroh relay]
 ```
 
 | Component | Responsibility |
 | --- | --- |
 | Rust + Slint client | Native UI, background API work, session/cache files and durable retry IDs. No WebView. |
 | Android platform bridge | Microphone permission, capture, speaker playback and audio mixing through JNI. |
+| Rust walkie-relay gateway | Proxies HTTP to the loopback API, authenticates relay connections and disconnects revoked grants. |
 | Python + SQLite API | Authoritative membership, invitations, channel validation, stored chat, moderation and peer discovery. No third-party Python dependencies. |
 | Peer voice mesh | Up to four sessions per room. Dual-stack direct paths with automatic fallback through the self-hosted iroh relay. |
 | HTTPS proxy / Cloudflare Tunnel | Carries API requests and encrypted relay traffic over WebSockets. |

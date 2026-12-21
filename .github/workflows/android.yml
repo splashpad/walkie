@@ -31,6 +31,11 @@ jobs:
             -e CARGO_INCREMENTAL=0 -e CARGO_BUILD_JOBS=2 \
             -v "$PWD:/workspace" walkie-android bash -euc '
               python3 -m unittest discover -s server -p "test_*.py"
+              cargo tree --locked -p walkie-client --target aarch64-linux-android --prefix none --format "{p} {f}" > /tmp/android-tree
+              if grep -E "^walkie-relay |^iroh-relay [^ ]+ ([^ ]*,)?server(,| |$)" /tmp/android-tree; then
+                echo "Relay server dependencies found in Android client" >&2
+                exit 1
+              fi
               cargo test --locked --workspace
               # Native tests are complete; Android uses the separate release profile.
               cargo clean --profile dev

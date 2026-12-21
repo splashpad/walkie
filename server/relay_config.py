@@ -33,12 +33,12 @@ def configured_relays():
         raise ValueError('WALKIE_PUBLIC_ORIGIN requires a bare origin')
     own = normalize(origin + '/iroh/') if origin else '/iroh/'
     aliases = os.getenv('WALKIE_RELAY_PUBLIC_URLS', '').strip()
-    trusted = {normalize(s.strip()) for s in aliases.split(',')} if aliases else {own}
+    trusted = [normalize(s.strip()) for s in aliases.split(',')] if aliases else [own]
     raw = os.getenv('WALKIE_RELAY_URLS', '').strip()
     if not raw:
         if os.getenv('WALKIE_EMBEDDED_RELAY') != '1':
             return []
-        return [dict(url=own, quic_port=None, use_auth=True)]
+        return [dict(url=trusted[0], quic_port=None, use_auth=True)]
     entries = json.loads(raw) if raw.startswith('[') else [
         {'url': s.strip()} for s in raw.split(',')]
     if len(entries) > 4:
@@ -49,11 +49,11 @@ def configured_relays():
             raise ValueError('Expected relay configuration object')
         url = normalize(entry.get('url'))
         port = entry.get('quic_port')
-        auth = entry.get('use_auth', url in trusted)
+        auth = entry.get('use_auth', url in trusted or url == own)
         if port is not None and (type(port) is not int or not 1 <= port <= 65535):
             raise ValueError('Invalid relay QUIC port')
         if type(auth) is not bool or (auth and url not in trusted):
-            raise ValueError('Relay authentication requires an explicitly trusted self-hosted URL')
+            raise ValueError('Authenticated relay URL must be in WALKIE_RELAY_PUBLIC_URLS or its default V3 allowlist')
         if any(r['url'] == url for r in result):
             raise ValueError('Duplicate relay URL')
         result.append(dict(url=url, quic_port=port, use_auth=auth))

@@ -109,16 +109,19 @@ returns 404 for `/internal/*`. Test the public path with `GET /iroh/ping` (200)
 and unauthenticated `GET /iroh/relay` (401). No public UDP listener is needed.
 
 The embedded relay defaults to `<WALKIE_PUBLIC_ORIGIN>/iroh/`. Configuring
-the origin enables URL-bound V3 handshakes. Without an origin the API advertises
+the origin enables URL-bound V3 handshakes. Without an origin or public URLs the API advertises
 only the relative path `/iroh/` and clients resolve it against their server.
 Without configured public URLs the gateway cannot negotiate V3.
 
 - `WALKIE_RELAY_PUBLIC_URLS` lists comma-separated canonical URLs accepted in
-  V3 signatures. It replaces the default URL list. Include the URL clients dial.
+  V3 signatures. It replaces the default URL list. Discovery advertises the
+  first entry unless you set `WALKIE_RELAY_URLS`. Include the URL clients dial.
 - `WALKIE_RELAY_URLS` overrides discovery with up to four comma-separated HTTPS
   URLs or JSON objects in an array. For example,
   `[{"url":"https://walkie.example.com/iroh/","quic_port":null,"use_auth":true}]`.
-  Authentication defaults to enabled for the configured gateway URLs only.
+  Authentication defaults to enabled for the configured gateway URLs.
+  Startup fails if an authenticated URL falls outside the V3 allowlist.
+  This includes the origin's `/iroh/` URL if an override excludes it.
   Only list your own gateways as trusted public URLs. External relays receive
   no Walkie credentials. Set the override to `[]` for direct-only discovery.
 - Running Python alone defaults to direct-only. For a separately managed API,
@@ -127,13 +130,19 @@ Without configured public URLs the gateway cannot negotiate V3.
   on both. Bind Python to loopback on port 8788 or adjust the gateway's
   `WALKIE_UPSTREAM_HOST` and `WALKIE_UPSTREAM_PORT`. The Docker supervisor
   generates the internal secret at startup and runs `/app/walkie_server.py`
-  by default. Override the script with `WALKIE_PYTHON_SCRIPT`.
+  by default. A replacement `WALKIE_PYTHON_SCRIPT` must write and flush
+  `READY` followed by a newline to stdout after binding when
+  `WALKIE_READY_PIPE=1`. On SIGTERM or SIGINT the gateway stops accepting,
+  drains HTTP for up to four seconds, closes the relay, then terminates Python.
 
 Authenticated clients POST to `/api/voice/p2p/relay-config`, then `join`, `poll`
 and `leave` under the same prefix. The API keeps endpoint-bound grant hashes
-in memory. An initial 30-second grant remains usable while its matching room
-lease is renewed. The edge checks active grants every two seconds. Leave,
-revocation, expiry and archival close active relay connections and prevent
+in memory. Replacing a pending token preserves its original 30-second deadline.
+After join, the grant lasts exactly as long as that signaling session. Polling
+renews the session. Minting a replacement token invalidates the previous one.
+The edge checks grant generations every two seconds and allows two connections
+per endpoint during network handoff. Leave, revocation, expiry and archival
+close active relay connections and prevent
 reconnects. The removed `/api/voice/join` route still returns 404.
 
 Peers prefer direct IPv4/IPv6 paths and automatically fall back to relayed

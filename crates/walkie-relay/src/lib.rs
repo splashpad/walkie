@@ -21,7 +21,7 @@ use iroh_relay::{
 };
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     convert::Infallible,
     fmt,
     net::SocketAddr,
@@ -30,12 +30,17 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, Semaphore},
+    task::JoinSet,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const DEADLINE: Duration = Duration::from_secs(10);
+const HTTP_CONNECTIONS: usize = 512;
+const RELAY_CONNECTIONS: usize = 512;
+const PER_ENDPOINT: usize = 2;
 const LIMIT: usize = 16384;
 const SECRET: &str = "x-walkie-internal-secret";
 
@@ -136,16 +141,17 @@ impl Upstream {
 #[derive(Deserialize)]
 struct Admission {
     allow: bool,
+    generation: Option<String>,
 }
 #[derive(Deserialize)]
 struct Active {
-    endpoint_ids: HashSet<String>,
+    generations: HashMap<String, String>,
 }
 
 struct Auth {
     upstream: Upstream,
-    capacity: Arc<Semaphore>,
-    connected: Mutex<HashMap<(EndpointId, ConnectionId), OwnedSemaphorePermit>>,
+    admissions: Semaphore,
+    connected: Mutex<HashMap<(EndpointId, ConnectionId), String>>,
 }
 impl fmt::Debug for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -161,21 +167,36 @@ impl AccessControl for Auth {
         let Some(token) = bearer(req.headers()) else {
             return deny;
         };
+        // Each internal call opens its own loopback socket. Only admissions
+        // compete for these slots, so sweeps never queue behind them.
+        let Ok(_admission) = self.admissions.try_acquire() else {
+            return deny;
+        };
         let id = req.endpoint_id();
         let data = serde_json::json!({"endpoint_id":id.to_string(),"token":token});
-        if let Ok(Admission { allow: true }) = self
+        let Ok(Admission {
+            allow: true,
+            generation: Some(generation),
+        }) = self
             .upstream
             .internal("/internal/relay-auth", Some(data))
             .await
-            && let Ok(permit) = self.capacity.clone().try_acquire_owned()
+        else {
+            return deny;
+        };
+        let mut connected = self.connected.lock().unwrap();
+        if self.admissions.is_closed()
+            || connected.len() >= RELAY_CONNECTIONS
+            || connected
+                .keys()
+                .filter(|(endpoint, _)| *endpoint == id)
+                .count()
+                >= PER_ENDPOINT
         {
-            self.connected
-                .lock()
-                .unwrap()
-                .insert((id, req.connection_id()), permit);
-            return Access::Allow;
+            return deny;
         }
-        deny
+        connected.insert((id, req.connection_id()), generation);
+        Access::Allow
     }
     fn on_disconnect(&self, id: EndpointId, conn: ConnectionId) {
         self.connected.lock().unwrap().remove(&(id, conn));
@@ -186,18 +207,14 @@ struct Edge {
     auth: Arc<Auth>,
     relay: RelayService,
     requests: Semaphore,
+    handshakes: Arc<Semaphore>,
 }
 impl Edge {
     async fn sweep(&self) {
-        let ids: HashSet<_> = self
-            .auth
-            .connected
-            .lock()
-            .unwrap()
-            .keys()
-            .map(|(id, _)| *id)
-            .collect();
-        if ids.is_empty() {
+        // Snapshot exact connections before the request. A later admission
+        // must never be judged against this response.
+        let connections = self.auth.connected.lock().unwrap().clone();
+        if connections.is_empty() {
             return;
         }
         let active = self
@@ -205,23 +222,25 @@ impl Edge {
             .upstream
             .internal::<Active>("/internal/relay-active", None)
             .await;
-        for id in ids {
+        for ((id, connection), generation) in connections {
             if !active
                 .as_ref()
-                .is_ok_and(|a| a.endpoint_ids.contains(&id.to_string()))
+                .is_ok_and(|a| a.generations.get(&id.to_string()) == Some(&generation))
             {
-                // on_disconnect releases the exact permit. A not-yet-registered
-                // admission stays tracked and is checked again next sweep.
-                self.relay.clients().disconnect(id, None);
+                self.relay.clients().disconnect(id, Some(connection));
             }
         }
     }
 
-    async fn dispatch(
-        &self,
-        mut req: Request<Incoming>,
-        permit: Arc<OwnedSemaphorePermit>,
-    ) -> Response<BytesBody> {
+    async fn dispatch(&self, mut req: Request<Incoming>) -> Response<BytesBody> {
+        if req
+            .headers()
+            .get_all(CONNECTION)
+            .iter()
+            .any(|v| v.to_str().is_err())
+        {
+            return empty(Status::BAD_REQUEST);
+        }
         match (req.method(), req.uri().path()) {
             (&Method::GET, "/iroh/ping") => empty(Status::OK),
             (&Method::GET, "/iroh/generate_204" | "/generate_204") => empty(Status::NO_CONTENT),
@@ -240,9 +259,11 @@ impl Edge {
                         .insert(UPGRADE, HeaderValue::from_static("websocket"));
                 }
                 *req.uri_mut() = Uri::from_static("/relay");
-                // Hyper releases the HTTP connection on upgrade. Retain its
-                // permit through authentication until on_connect takes over.
-                req.extensions_mut().insert(permit);
+                // Request parts live through iroh's handshake, beyond HTTP upgrade.
+                let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
+                    return empty(Status::SERVICE_UNAVAILABLE);
+                };
+                req.extensions_mut().insert(Arc::new(permit));
                 RelayServiceWithNotify::with_timeout(
                     self.relay.clone(),
                     Arc::new(Notify::new()),
@@ -319,7 +340,7 @@ impl EdgeServer {
                 addr,
                 secret: secret.parse()?,
             },
-            capacity: Arc::new(Semaphore::new(512)),
+            admissions: Semaphore::new(8),
             connected: Mutex::default(),
         });
         let mut limit = ClientRateLimit::new(262_144.try_into()?);
@@ -338,25 +359,21 @@ impl EdgeServer {
                 auth,
                 relay: builder.build()?,
                 requests: Semaphore::new(128),
+                handshakes: Arc::new(Semaphore::new(128)),
             }),
         })
     }
     pub fn relay(&self) -> &RelayService {
         &self.edge.relay
     }
-    pub async fn healthy(&self) -> bool {
-        let req = Request::get("/health")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        self.edge
-            .auth
-            .upstream
-            .send(req)
-            .await
-            .is_ok_and(|r| r.status() == Status::OK)
-    }
     pub async fn serve(self) -> Result<()> {
-        let edge = self.edge;
+        self.serve_until(std::future::pending()).await
+    }
+
+    pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+        let Self { listener, edge } = self;
+        let mut tasks = JoinSet::new();
+        let drain = CancellationToken::new();
         let sweeper = async {
             let mut ticks = tokio::time::interval(Duration::from_secs(2));
             loop {
@@ -364,26 +381,135 @@ impl EdgeServer {
                 edge.sweep().await;
             }
         };
-        let accept = async {
-            loop {
-                let permit = Arc::new(edge.auth.capacity.clone().acquire_owned().await?);
-                let (stream, _) = self.listener.accept().await?;
-                let edge = edge.clone();
-                tokio::spawn(async move {
-                    let io = TokioIo::new(MaybeTlsStream::Plain(stream));
-                    let service = service_fn(move |req| {
-                        let (edge, permit) = (edge.clone(), permit.clone());
-                        async move { Ok::<_, Infallible>(edge.dispatch(req, permit).await) }
+        tokio::pin!(shutdown, sweeper);
+        let result = loop {
+            tokio::select! {
+                _ = &mut shutdown => break Ok(()),
+                _ = &mut sweeper => unreachable!(),
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                accepted = listener.accept(), if tasks.len() < HTTP_CONNECTIONS => {
+                    let (stream, _) = match accepted {
+                        Ok(stream) => stream,
+                        Err(error) => break Err(error.into()),
+                    };
+                    let edge = edge.clone();
+                    let drain = drain.clone();
+                    tasks.spawn(async move {
+                        let io = TokioIo::new(MaybeTlsStream::Plain(stream));
+                        let service = service_fn(move |req| {
+                            let edge = edge.clone();
+                            async move { Ok::<_, Infallible>(edge.dispatch(req).await) }
+                        });
+                        let connection = http1::Builder::new()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(DEADLINE)
+                            .serve_connection(io, service)
+                            .with_upgrades();
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _ = &mut connection => {},
+                            _ = drain.cancelled() => {
+                                connection.as_mut().graceful_shutdown();
+                                let _ = connection.await;
+                            }
+                        }
                     });
-                    let _ = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(DEADLINE)
-                        .serve_connection(io, service)
-                        .with_upgrades()
-                        .await;
-                });
+                }
             }
         };
-        tokio::select! {result=accept=>result,_=sweeper=>unreachable!()}
+        drop(listener);
+        edge.auth.admissions.close();
+        drain.cancel();
+        if timeout(Duration::from_secs(4), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.shutdown().await;
+        }
+        edge.relay.clients().shutdown().await;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn saturated_relay_and_auth_still_allow_sweeps_and_http() {
+        let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let health = format!("http://{}/health", public.local_addr().unwrap());
+        let upstream = format!("http://{}", api.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = EdgeServer::new(public, upstream, "secret", None).unwrap();
+        let auth = server.edge.auth.clone();
+        let _busy = auth
+            .admissions
+            .try_acquire_many(auth.admissions.available_permits() as u32)
+            .unwrap();
+        let request = || {
+            let (parts, _) = Request::get("/relay")
+                .header(AUTHORIZATION, "Bearer test")
+                .body(())
+                .unwrap()
+                .into_parts();
+            ClientRequest::new(
+                iroh_base::SecretKey::generate().public(),
+                ProtocolVersion::V3,
+                parts,
+            )
+        };
+        assert!(matches!(
+            auth.on_connect(&request()).await,
+            Access::Deny { .. }
+        ));
+        for _ in 0..RELAY_CONNECTIONS {
+            let req = request();
+            auth.connected
+                .lock()
+                .unwrap()
+                .insert((req.endpoint_id(), req.connection_id()), "active".into());
+        }
+        let task = tokio::spawn(server.serve());
+        timeout(Duration::from_secs(2), async {
+            let mut paths = Vec::new();
+            let health = tokio::spawn(reqwest::get(health));
+            for _ in 0..2 {
+                let (mut stream, _) = api.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                paths.push(
+                    String::from_utf8(headers)
+                        .unwrap()
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"generations\":{}}")
+                    .await
+                    .unwrap();
+            }
+            paths.sort();
+            assert_eq!(
+                paths,
+                [
+                    "GET /health HTTP/1.1",
+                    "GET /internal/relay-active HTTP/1.1"
+                ]
+            );
+            assert_eq!(health.await.unwrap().unwrap().status(), Status::OK);
+        })
+        .await
+        .unwrap();
+        task.abort();
     }
 }

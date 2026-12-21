@@ -203,8 +203,10 @@ class P2PSignalingTests(unittest.TestCase):
             self.assertEqual(self.call('join', dict(body, relay_url=bad))[0], 400)
         status, joined = self.call('join', dict(body, relay_url=own))
         self.assertEqual(status, 200)
+        self.assertEqual(joined['peers'], [])
         self.assertEqual(self.call('poll', dict(session_id=legacy['session_id']), kid)[1]['peers'], [])
         modern = self.call('join', dict(body, endpoint_id='b'*64, relay_url=own))[1]
+        self.assertEqual(len(modern['peers']), 1)
         peer = next(p for p in modern['peers'] if p['endpoint_id'] == 'a'*64)
         self.assertEqual((peer['addresses'], peer['relay_url']), ([], own))
         self.assertNotIn(config['relays'][0]['auth_token'], str(modern))
@@ -221,7 +223,7 @@ class P2PSignalingTests(unittest.TestCase):
             return self.call('relay-config', dict(channel_id='voice', endpoint_id=format(i, '064x')), token)
 
         def active():
-            return self.store.relay_internal('GET', '/internal/relay-active', {})['endpoint_ids']
+            return list(self.store.relay_internal('GET', '/internal/relay-active', {})['generations'])
 
         for i in range(4):
             self.assertEqual(grant(i)[0], 200)
@@ -251,6 +253,49 @@ class P2PSignalingTests(unittest.TestCase):
             else:
                 self.store.dispatch('POST', '/api/admin/channels/update', ADMIN, dict(id='voice', archived=True))
             self.assertEqual(active(), [])
+
+    def test_pending_rotations_preserve_original_deadline(self):
+        self.store.relays = [dict(url='/iroh/', quic_port=None, use_auth=True)]
+        body = dict(channel_id='voice', endpoint_id='c'*64)
+        deadline = self.now.return_value + 30
+        generations = set()
+        for elapsed in (0, 10, 20, 29):
+            self.now.return_value = deadline - 30 + elapsed
+            config = self.call('relay-config', body)[1]
+            self.assertEqual(config['expires_at'], deadline)
+            data = dict(endpoint_id=body['endpoint_id'], token=config['relays'][0]['auth_token'])
+            generation = self.store.relay_internal('POST', '/internal/relay-auth', data)['generation']
+            self.assertNotIn(generation, generations)
+            generations.add(generation)
+        self.now.return_value = deadline
+        self.assertFalse(self.store.relay_internal('POST', '/internal/relay-auth', data)['allow'])
+
+    def test_rotated_joined_grant_expires_with_exact_session(self):
+        self.store.relays = [dict(url='/iroh/', quic_port=None, use_auth=True)]
+        body = dict(channel_id='voice', endpoint_id='c'*64)
+
+        def mint():
+            config = self.call('relay-config', body)[1]
+            return dict(endpoint_id=body['endpoint_id'], token=config['relays'][0]['auth_token'])
+
+        def auth(data):
+            return self.store.relay_internal('POST', '/internal/relay-auth', data)
+
+        first = mint()
+        admission = auth(first)
+        session = self.joined(endpoint=body['endpoint_id'])
+        self.now.return_value += 20
+        renewed = self.call('poll', dict(session_id=session['session_id']))[1]
+        self.assertEqual(auth(first), admission)
+        self.now.return_value = renewed['expires_at'] - 1
+        second = mint()
+        self.assertFalse(auth(first)['allow'])
+        self.assertNotEqual(auth(second)['generation'], admission['generation'])
+        self.now.return_value += 1
+        self.assertFalse(auth(second)['allow'])
+        replacement = self.joined(endpoint=body['endpoint_id'])
+        self.assertNotEqual(replacement['session_id'], session['session_id'])
+        self.assertFalse(auth(second)['allow'])
 
     def test_mapped_addresses_rejected(self):
         for host in ('127.0.0.1', '192.168.1.1', '0.0.0.0', '224.0.0.1'):

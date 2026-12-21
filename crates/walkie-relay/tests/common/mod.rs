@@ -41,11 +41,31 @@ impl Family {
                 r#"
 from walkie_server import ApiError, Store, make_server
 import os
+import time
+import walkie_server
+from unittest.mock import Mock
+
+# Advance only the signaling clock, keeping sockets and timers on real time.
+walkie_server.time = Mock(wraps=time)
+walkie_server.time.time.return_value = int(time.time())
 
 class TestStore(Store):
     fault = 0
+    admissions = {}
+
+    def relay_internal(self, method, path, data):
+        with self.lock:
+            result = super().relay_internal(method, path, data)
+            if result.get('allow'):
+                key = data['endpoint_id']
+                self.admissions[key] = self.admissions.get(key, 0) + 1
+            return result
 
     def dispatch(self, method, path, token, data):
+        if path == '/api/voice/p2p/test-clock':
+            with self.lock:
+                walkie_server.time.time.return_value += data.get('advance', 0)
+                return self.admissions.copy()
         if path == '/api/voice/p2p/test-poll-fault':
             self.fault = data['status']
             return {}

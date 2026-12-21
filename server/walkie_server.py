@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import threading
 import time
@@ -112,24 +113,30 @@ class Store:
                              if value['expires_at'] > now and value['member_id'] in members
                              and value['room_id'] in channels}
 
-        owners = {(s['endpoint_id'], s['member_id'], s['room_id']) for s in self.p2p_sessions.values()}
+        # A null session_id denotes a pending grant. Once joined, only the
+        # bound session controls lifetime, even when the credential is rotated.
         self.p2p_relay_grants = {
             key: grant for key, grant in self.p2p_relay_grants.items()
             if grant['member_id'] in members and grant['room_id'] in channels
-            and (grant['expires_at'] > now or (key, grant['member_id'], grant['room_id']) in owners)
+            and (grant['session_id'] in self.p2p_sessions if grant['session_id'] is not None
+                 else grant['pending_until'] > now)
         }
 
-    def relay_config(self, endpoint, member, room, now):
-        expires = now + 30
+    def relay_config(self, endpoint, member, room, now, session):
+        expires = session['expires_at'] if session else now + 30
         if any(r['use_auth'] for r in self.relays):
-            joined = {s['endpoint_id'] for s in self.p2p_sessions.values()}
-            if endpoint not in joined and endpoint not in self.p2p_relay_grants:
-                pending = [g for k, g in self.p2p_relay_grants.items() if k not in joined]
+            previous = self.p2p_relay_grants.get(endpoint)
+            if not session and previous:
+                expires = previous['pending_until']
+            elif not session:
+                pending = [g for g in self.p2p_relay_grants.values() if g['session_id'] is None]
                 if len(pending) >= 256 or sum(g['member_id'] == member for g in pending) >= 4:
                     raise ApiError(429, 'Too many pending relay grants')
             token = secrets.token_urlsafe(32)
-            self.p2p_relay_grants[endpoint] = dict(token_hash=digest(token), member_id=member,
-                                                   room_id=room, expires_at=expires)
+            self.p2p_relay_grants[endpoint] = dict(
+                token_hash=digest(token), generation=secrets.token_hex(16),
+                member_id=member, room_id=room, pending_until=expires if not session else None,
+                session_id=session['session_id'] if session else None)
         relays = [dict(url=r['url'], quic_port=r['quic_port'],
                        **({'auth_token': token} if r['use_auth'] else {})) for r in self.relays]
         return dict(relays=relays, expires_at=expires)
@@ -138,12 +145,14 @@ class Store:
         with self.lock:
             self.p2p_evict(int(time.time()))
             if (method, path) == ('GET', '/internal/relay-active'):
-                return {'endpoint_ids': list(self.p2p_relay_grants)}
+                return {'generations': {key: grant['generation']
+                                        for key, grant in self.p2p_relay_grants.items()}}
             if (method, path) == ('POST', '/internal/relay-auth'):
                 endpoint, token = data.get('endpoint_id'), data.get('token')
                 grant = self.p2p_relay_grants.get(endpoint) if isinstance(endpoint, str) else None
-                return {'allow': bool(grant and isinstance(token, str)
-                                      and hmac.compare_digest(grant['token_hash'], digest(token)))}
+                if grant and isinstance(token, str) and hmac.compare_digest(grant['token_hash'], digest(token)):
+                    return {'allow': True, 'generation': grant['generation']}
+                return {'allow': False}
             raise ApiError(404, 'Not found')
 
     def candidates(self, data, capabilities, previous=None):
@@ -160,7 +169,8 @@ class Store:
         names = {r['id']: r['name'] for r in self.db.execute('SELECT id,name FROM members WHERE revoked=0')}
         peers = []
         for peer in self.p2p_sessions.values():
-            if not peer['addresses'] and 'iroh-relay-v1' not in session['capabilities']:
+            if ((not peer['addresses'] and 'iroh-relay-v1' not in session['capabilities'])
+                    or (not session['addresses'] and 'iroh-relay-v1' not in peer['capabilities'])):
                 continue
             if peer['room_id'] == session['room_id'] and peer['session_id'] != session['session_id']:
                 peers.append({**{key: peer[key] for key in ('session_id', 'identity', 'member_id', 'endpoint_id', 'expires_at')},
@@ -188,7 +198,7 @@ class Store:
                 if owner and (owner['member_id'] != member['id'] or owner['room_id'] != channel_id):
                     raise ApiError(409, 'Endpoint already registered')
             if path.endswith('/relay-config'):
-                return self.relay_config(endpoint_id, member['id'], channel_id, now)
+                return self.relay_config(endpoint_id, member['id'], channel_id, now, session)
             capabilities = data.get('capabilities', [])
             if not isinstance(capabilities, list) or not all(isinstance(c, str) for c in capabilities):
                 raise ApiError(400, 'Invalid capabilities')
@@ -207,6 +217,8 @@ class Store:
                        'member_id': member['id'], 'endpoint_id': endpoint_id, **candidates,
                        'room_id': channel_id, 'expires_at': now + 30}
             self.p2p_sessions[session['session_id']] = session
+            if grant := self.p2p_relay_grants.get(endpoint_id):
+                grant.update(session_id=session['session_id'], pending_until=None)
             return self.p2p_snapshot(session, now)
         session_id = data.get('session_id')
         if not isinstance(session_id, str) or not re.fullmatch(r'[0-9a-f]{32}', session_id):
@@ -488,8 +500,14 @@ def main():
     store = Store(path, os.environ.get('WALKIE_ADMIN_TOKEN', ''), os.environ.get('WALKIE_INVITE'))
     web_auth = WebAuth(os.environ.get('WALKIE_WEB_PASSWORD_HASH'), os.environ.get('WALKIE_PUBLIC_ORIGIN'))
     server = make_server(store, os.environ.get('WALKIE_HOST', '127.0.0.1'), int(os.environ.get('WALKIE_PORT', '8787')), web_auth)
-    print('Walkie family API started; credentials and request logging disabled.', flush=True)
+    # server_close joins request threads before the database closes.
+    server.daemon_threads = False
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
+        if os.environ.get('WALKIE_READY_PIPE') == '1':
+            print('READY', flush=True)
+        else:
+            print('Walkie family API started; credentials and request logging disabled.', flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

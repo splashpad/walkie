@@ -88,7 +88,7 @@ impl Peer {
 
     // The room controller owns renewable authorization and closes this endpoint
     // on lease expiry, signaling failure or shutdown. Raw peers remain time-bound.
-    pub async fn bind_room(
+    pub(crate) async fn bind_room(
         secret_key: iroh::SecretKey,
         room: &str,
         mode: NetworkMode,
@@ -168,18 +168,7 @@ impl Peer {
         self.endpoint.network_change().await;
     }
     pub fn relay_url(&self) -> Option<String> {
-        self.endpoint
-            .addr()
-            .relay_urls()
-            .next()
-            .map(ToString::to_string)
-    }
-    pub(crate) fn relay_online(&self) -> bool {
-        self.endpoint
-            .home_relay_status()
-            .get()
-            .iter()
-            .any(|status| status.is_connected())
+        self.offer().relay_urls().next().map(ToString::to_string)
     }
 
     pub fn home_relay_status_summary(&self) -> String {
@@ -195,6 +184,13 @@ impl Peer {
     /// Contains public key and routing addresses only, never a secret key.
     pub fn offer(&self) -> Offer {
         let mut offer = self.endpoint.addr();
+        // addr() may retain a home relay during reconnect or after denial.
+        offer.addrs.retain(|addr| !addr.is_relay());
+        for status in self.endpoint.home_relay_status().get() {
+            if status.is_connected() {
+                offer = offer.with_relay_url(status.url().clone());
+            }
+        }
         // Explicit loopback/interface binds are useful before address discovery.
         for addr in self.endpoint.bound_sockets() {
             if !addr.ip().is_unspecified() {
@@ -562,10 +558,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_relay_only_exchanges_pcm_both_ways() {
+    async fn relay_only_pcm_resumes_after_grant_deadline_and_websocket_reconnect() {
         let family = Family::start().await;
-        let (a, _) = assisted(&family, true).await;
-        let (b, _) = assisted(&family, true).await;
+        let (a, session_a) = assisted(&family, true).await;
+        let (b, session_b) = assisted(&family, true).await;
         assert_eq!(
             a.offer().ip_addrs().count() + b.offer().ip_addrs().count(),
             0
@@ -591,15 +587,38 @@ mod tests {
         .unwrap();
         left.handle.set_muted(false);
         right.handle.set_muted(false);
-        tokio::join!(frames(&left, 45), frames(&right, 45));
-        let mut received = [0, 0];
-        while let Ok((side, pcm)) = rx.try_recv() {
-            assert_eq!(pcm, vec![1234; FRAME_SAMPLES]);
-            received[side] += 1;
+        for sample in [1234, 2345] {
+            if sample == 2345 {
+                // Move past the original 30-second grant and lease, renewing
+                // both sessions without ever requesting new credentials.
+                for _ in 0..2 {
+                    family.post("test-clock", json!({"advance":20})).await;
+                    for session in [&session_a, &session_b] {
+                        family.post("poll", json!({"session_id":session})).await;
+                    }
+                }
+                reconnect(&family, &a).await;
+            }
+            // Distinct samples prove resumed traffic, even with buffered PCM.
+            timeout(Duration::from_secs(8), async {
+                let mut received = [0, 0];
+                while received.iter().any(|&n| n < 5) {
+                    for call in [&left, &right] {
+                        call.handle.send_pcm(vec![sample; FRAME_SAMPLES]).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    while let Ok((side, pcm)) = rx.try_recv() {
+                        if pcm == vec![sample; FRAME_SAMPLES] {
+                            received[side] += 1;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(left.route(), Route::Relayed);
+            assert_eq!(right.route(), Route::Relayed);
         }
-        assert!(received.iter().all(|&n| n >= 5), "{received:?}");
-        assert_eq!(left.route(), Route::Relayed);
-        assert_eq!(right.route(), Route::Relayed);
         drop((left, right));
         a.close().await;
         b.close().await;
@@ -627,20 +646,34 @@ mod tests {
         b.close().await;
     }
 
+    async fn reconnect(family: &Family, peer: &Peer) {
+        let id = peer.offer().id;
+        let key = id.to_string();
+        let before = family.post("test-clock", json!({})).await[&key]
+            .as_u64()
+            .unwrap();
+        assert!(family.relay.clients().disconnect(id, None));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let count = family.post("test-clock", json!({})).await[&key]
+                    .as_u64()
+                    .unwrap();
+                if count > before && peer.relay_url().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn relay_reconnects_until_leave_then_sweeper_disconnects_and_denies() {
         let family = Family::start().await;
         let (peer, session) = assisted(&family, true).await;
-        let id = peer.offer().id;
         family.post("poll", json!({"session_id":session})).await;
-        assert!(family.relay.clients().disconnect(id, None));
-        // A second registered connection proves a fresh admission, even if
-        // the online watcher coalesces both transitions.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(peer.wait_online(Duration::from_secs(10)).await);
-        assert!(family.relay.clients().disconnect(id, None));
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(peer.wait_online(Duration::from_secs(10)).await);
+        reconnect(&family, &peer).await;
         family.post("leave", json!({"session_id":session})).await;
         assert_revoked(&family, peer).await;
     }
@@ -683,6 +716,8 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(peer.relay_url(), None);
+        assert!(peer.offer().relay_urls().next().is_none());
         assert!(!family.relay.clients().disconnect(id, None));
         peer.close().await;
     }

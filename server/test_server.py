@@ -79,9 +79,11 @@ class ServerTests(unittest.TestCase):
                                         dict(channel_id='voice', endpoint_id=endpoint), ADMIN)
             self.assertEqual(code, 200)
             token = result['relays'][0]['auth_token']
-            self.assertEqual(internal('relay-active'), dict(endpoint_ids=[endpoint]))
+            generation = internal('relay-active')['generations'][endpoint]
+            self.assertRegex(generation, r'^[0-9a-f]{32}$')
             for key, value, allowed in [(endpoint, token, True), ('b'*64, token, False), (endpoint, 'bad', False)]:
-                self.assertEqual(internal('relay-auth', dict(endpoint_id=key, token=value)), dict(allow=allowed))
+                expected = dict(allow=True, generation=generation) if allowed else dict(allow=False)
+                self.assertEqual(internal('relay-auth', dict(endpoint_id=key, token=value)), expected)
 
     def test_configured_relays(self):
         from unittest.mock import patch
@@ -99,6 +101,17 @@ class ServerTests(unittest.TestCase):
                             '[{"url":"https://other.example","quic_port":0}]']:
                 os.environ['WALKIE_RELAY_URLS'] = invalid
                 with self.assertRaises(ValueError, msg=invalid):
+                    configured_relays()
+
+    def test_public_relay_override_controls_v3_discovery(self):
+        from unittest.mock import patch
+        from relay_config import configured_relays
+        with patch.dict(os.environ, WALKIE_EMBEDDED_RELAY='1', WALKIE_PUBLIC_ORIGIN='https://family.example',
+                        WALKIE_RELAY_URLS='', WALKIE_RELAY_PUBLIC_URLS='https://Z.example/iroh, https://a.example'):
+            self.assertEqual(configured_relays(), [dict(url='https://z.example/iroh/', use_auth=True, quic_port=None)])
+            for raw in ('https://family.example/iroh/', '[{"url":"https://family.example/iroh/","use_auth":true}]'):
+                os.environ['WALKIE_RELAY_URLS'] = raw
+                with self.assertRaisesRegex(ValueError, 'WALKIE_RELAY_PUBLIC_URLS'):
                     configured_relays()
 
     def test_auth_and_single_use_invite(self):

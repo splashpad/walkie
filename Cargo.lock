@@ -7398,6 +7398,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "futures-util",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
