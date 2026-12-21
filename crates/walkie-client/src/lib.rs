@@ -274,15 +274,15 @@ fn load_account_state(session: &Session, path: &PathBuf) -> State {
 
 fn quarantine_legacy_pending(path: &PathBuf) -> Result<(), String> {
     let _guard = FILE_IO.lock().unwrap();
-    let existing = std::fs::read(path)
-        .ok()
-        .and_then(|s| serde_json::from_slice::<Option<Pending>>(&s).ok())
-        .flatten();
-    let Some(pending) = existing else {
-        return Ok(());
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Could not inspect existing unsent draft.".to_owned()),
     };
-    if !pending.owner.is_empty() {
-        return Ok(());
+    match serde_json::from_slice::<Option<Pending>>(&bytes) {
+        Ok(None) => return Ok(()),
+        Ok(Some(pending)) if !pending.owner.is_empty() => return Ok(()),
+        Ok(Some(_)) | Err(_) => {}
     }
     let quarantine = path.with_file_name(format!("outgoing.legacy.{}.json", uuid::Uuid::new_v4()));
     std::fs::rename(path, &quarantine)
@@ -613,11 +613,7 @@ fn session_still_active(lifetime: &Lifetime, expected_epoch: u64) -> bool {
     let (epoch, logout_status) = credential_snapshot();
     epoch == expected_epoch && logout_status == LogoutStatus::None
 }
-fn retry_pending_credential_save(
-    session_path: &PathBuf,
-    cache_path: &PathBuf,
-    pending_path: &PathBuf,
-) -> Option<Result<(), String>> {
+fn retry_pending_credential_save(session_path: &PathBuf) -> Option<Result<(), String>> {
     let mut state = CREDENTIAL_STATE.lock().unwrap();
     let (op, pending_session) = state.pending_persist.clone()?;
     if state.committed_epoch != op || state.logout_status != LogoutStatus::None {
@@ -626,8 +622,8 @@ fn retry_pending_credential_save(
     }
     match write_state(None, session_path, &pending_session) {
         Ok(()) => {
-            let _ = write_state(None, cache_path, &State::default());
-            let _ = write_state(None, pending_path, &Option::<Pending>::None);
+            // Preserve any account-owned cache/outbox created since enrollment;
+            // foreign-owner files are already rejected by load_account_*().
             state.pending_persist = None;
             Some(Ok(()))
         }
@@ -668,10 +664,10 @@ fn commit_enrollment(
     if op <= state.logout_epoch || op <= state.committed_epoch {
         return Err("Sign-in superseded.".into());
     }
-    state.committed_epoch = op;
-    state.logout_status = LogoutStatus::None;
     match write_state(None, session_path, session) {
         Ok(()) => {
+            state.committed_epoch = op;
+            state.logout_status = LogoutStatus::None;
             state.pending_persist = None;
             // Clear any prior account's cache/outbox atomically with the new credentials.
             let _ = write_state(None, cache_path, &State::default());
@@ -679,8 +675,21 @@ fn commit_enrollment(
             Ok(EnrollmentCommit::Persisted)
         }
         Err(e) => {
+            // Never clear failed/pending logout protection if an earlier account's
+            // credentials could still be sitting on disk.
+            if matches!(
+                state.logout_status,
+                LogoutStatus::Pending | LogoutStatus::Failed
+            ) {
+                state.logout_status = LogoutStatus::Failed;
+                return Err(format!(
+                    "Previous session could not be cleared from disk ({e}). Retry sign out first."
+                ));
+            }
             // Preserve the issued bearer token in memory so persistence can be retried
             // without losing a consumed single-use invitation.
+            state.committed_epoch = op;
+            state.logout_status = LogoutStatus::None;
             state.pending_persist = Some((op, session.clone()));
             Ok(EnrollmentCommit::NeedsPersist(e))
         }
@@ -1349,6 +1358,14 @@ fn worker(
             Ok(Command::Join(epoch, server, name, invite)) => {
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
+                    if matches!(
+                        credential_snapshot().1,
+                        LogoutStatus::Pending | LogoutStatus::Failed
+                    ) {
+                        return Err(ApiError::client(
+                            "Finish clearing the previous session first (tap Retry sign out).",
+                        ));
+                    }
                     let server = valid_server(&server).map_err(ApiError::client)?;
                     if name.trim().is_empty() || name.chars().count() > 32 {
                         return Err(ApiError::client("Choose a nickname up to 32 characters."));
@@ -1441,6 +1458,14 @@ fn worker(
             Ok(Command::ParentSignIn(epoch, server, token)) => {
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
+                    if matches!(
+                        credential_snapshot().1,
+                        LogoutStatus::Pending | LogoutStatus::Failed
+                    ) {
+                        return Err(ApiError::client(
+                            "Finish clearing the previous session first (tap Retry sign out).",
+                        ));
+                    }
                     let (new_session, new_state) = admin::sign_in_parent(&client, &server, &token)?;
                     let (still_alive, commit) = complete_enrollment(
                         &ui.lifetime,
@@ -1502,7 +1527,11 @@ fn worker(
                                 "Retry your unsent message before sending a different one.",
                             ));
                         }
-                    } else {
+                    }
+                    // Quarantine any unowned legacy draft BEFORE mutating in-memory pending
+                    // so a quarantine failure never enables Discard retry over it.
+                    quarantine_legacy_pending(&pending_path).map_err(ApiError::client)?;
+                    if pending.is_none() {
                         pending = Some(Pending {
                             id: uuid::Uuid::new_v4().to_string(),
                             channel: ch,
@@ -1510,7 +1539,6 @@ fn worker(
                             owner: account_owner(&session),
                         });
                     }
-                    quarantine_legacy_pending(&pending_path).map_err(ApiError::client)?;
                     save_account_data(&ui.lifetime, seen_credential_epoch, &pending_path, &pending)
                         .map_err(|e| ApiError::client(e.into_message()))?;
                     let p = pending.as_ref().unwrap();
@@ -1570,6 +1598,13 @@ fn worker(
                 }
             }
             Ok(Command::DiscardPending) => {
+                if pending.is_none() {
+                    continue;
+                }
+                if let Err(e) = quarantine_legacy_pending(&pending_path) {
+                    status(&ui, e);
+                    continue;
+                }
                 match save_account_data(
                     &ui.lifetime,
                     seen_credential_epoch,
@@ -2134,9 +2169,7 @@ fn worker(
             && last_poll.elapsed() >= Duration::from_secs(2)
         {
             last_poll = Instant::now();
-            if let Some(Ok(())) =
-                retry_pending_credential_save(&session_path, &cache_path, &pending_path)
-            {
+            if let Some(Ok(())) = retry_pending_credential_save(&session_path) {
                 update(&ui, |w| {
                     if w.get_status().starts_with("Signed in, retrying") {
                         w.set_status("".into());
@@ -2518,8 +2551,27 @@ mod tests {
         assert!(quarantined_ids.contains(&"legacy-id-1".to_string()));
         assert!(quarantined_ids.contains(&"legacy-id-2".to_string()));
 
-        // Consumed-invite enrollment facing a disk write failure preserves the token in memory
-        // and persists cleanly on retry without resubmitting the single-use invite.
+        // Failed logout + failed replacement write MUST preserve LogoutStatus::Failed
+        // so the previous account's on-disk token is never exposed as cleared.
+        let blocked_logout = begin_logout();
+        assert!(commit_logout_durable(blocked_logout, &bad_path, &cache, &pending_file).is_err());
+        let blocked_replace = begin_enrollment();
+        assert!(commit_enrollment(
+            blocked_replace,
+            &bad_path,
+            &cache,
+            &pending_file,
+            &account_b
+        )
+        .is_err());
+        assert_eq!(load_credentials(&file).2, LogoutStatus::Failed);
+        // Once disk is writable, logout commits cleanly.
+        assert!(commit_logout_durable(blocked_logout, &file, &cache, &pending_file).unwrap());
+        assert_eq!(load_credentials(&file).2, LogoutStatus::Committed);
+
+        // Consumed-invite enrollment facing a disk write failure (after clean logout)
+        // preserves the token in memory, and retrying persistence preserves newer
+        // account-owned pending drafts created after enrollment.
         let recoverable_op = begin_enrollment();
         assert!(matches!(
             commit_enrollment(recoverable_op, &bad_path, &cache, &pending_file, &old).unwrap(),
@@ -2529,11 +2581,26 @@ mod tests {
         assert_eq!(in_mem.token, old.token);
         assert_eq!(in_mem_epoch, recoverable_op);
         assert_eq!(in_mem_status, LogoutStatus::None);
-        assert_eq!(
-            retry_pending_credential_save(&file, &cache, &pending_file),
-            Some(Ok(()))
+        let new_draft = Some(Pending {
+            id: "post-enroll-draft".into(),
+            channel: "general".into(),
+            body: "Keep me on retry".into(),
+            owner: account_owner(&old),
+        });
+        assert!(
+            save_account_data(&active_lifetime, recoverable_op, &pending_file, &new_draft).is_ok()
         );
+        assert_eq!(retry_pending_credential_save(&file), Some(Ok(())));
         assert_eq!(load::<Session>(&file).token, old.token);
+        assert_eq!(
+            load_account_pending(&old, &pending_file).unwrap().id,
+            "post-enroll-draft"
+        );
+        // Unreadable outgoing.json path propagates error from quarantine instead of treating as absent.
+        let dir_as_file = dir.join("not-a-file");
+        std::fs::create_dir(&dir_as_file).unwrap();
+        assert!(quarantine_legacy_pending(&dir_as_file).is_err());
+
         let clear_after_recover = begin_logout();
         assert!(commit_logout_durable(clear_after_recover, &file, &cache, &pending_file).unwrap());
         assert_eq!(load_credentials(&file).2, LogoutStatus::Committed);
