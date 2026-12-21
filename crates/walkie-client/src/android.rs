@@ -265,7 +265,7 @@ pub fn shutdown_voice(session_id: u64) {
 pub fn voice_status(session_id: u64, event: &VoiceStatus) {
     let phase = match event {
         VoiceStatus::Connected | VoiceStatus::PeerJoined(_) => PHASE_CONNECTED,
-        VoiceStatus::Error(_) => PHASE_INTERRUPTED,
+        VoiceStatus::Interrupted => PHASE_INTERRUPTED,
         _ => return,
     };
     {
@@ -486,6 +486,21 @@ pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_onAudioLost(
 ) {
     shutdown_voice(sid as u64);
     send(None, Command::AudioLost(sid as u64));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_splashpad_walkie_WalkieActivity_isVoiceSessionValid(
+    _env: jni::JNIEnv,
+    _class: JClass,
+    sid: jlong,
+) -> jboolean {
+    let valid = sid > 0
+        && VOICE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| v.session_id == sid as u64 && v.ui.lifetime.owns_join(v.join_gen));
+    jboolean::from(valid)
 }
 
 #[no_mangle]

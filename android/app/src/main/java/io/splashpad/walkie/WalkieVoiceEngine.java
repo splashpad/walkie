@@ -37,10 +37,10 @@ public final class WalkieVoiceEngine {
 
     private final Context appContext;
     private final Handler main = new Handler(Looper.getMainLooper());
-    // Device setup, route changes and release run in submission order. A new join
-    // cannot acquire audio mode until the previous session has released it.
-    private final ExecutorService devices = Executors.newSingleThreadExecutor(
-            r -> new Thread(r, "walkie-devices"));
+    // Non-blocking system cleanup (wake/wifi locks, callbacks, focus, audio mode/routing)
+    // runs independently so a wedged AudioRecord/AudioTrack HAL cannot leak locks or starve joins.
+    private final ExecutorService resources = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "walkie-resources"));
 
     private final ExecutorService signals = Executors.newSingleThreadExecutor(
             r -> new Thread(r, "walkie-signals"));
@@ -48,6 +48,7 @@ public final class WalkieVoiceEngine {
     private enum State { IDLE, STARTING, ACTIVE, STOPPING }
     private State state = State.IDLE;
     private AudioSession current;
+    private volatile AudioSession previousClosing;
     private WeakReference<WalkieActivity> activity = new WeakReference<>(null);
     private boolean foreground;
     // WalkieActivity loads libwalkie before attaching. A service created from
@@ -104,7 +105,9 @@ public final class WalkieVoiceEngine {
             owner.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return START_PERMISSION_REQUESTED;
         }
-        if (!session.active.get()) return START_CANCELLED;
+        if (!session.active.get() || !WalkieActivity.isVoiceSessionValid(session.sessionId)) {
+            return START_CANCELLED;
+        }
         try {
             appContext.startForegroundService(new Intent(appContext, WalkieVoiceService.class)
                     .setAction(WalkieVoiceService.ACTION_START)
@@ -135,24 +138,38 @@ public final class WalkieVoiceEngine {
     int startAudio(WalkieActivity owner, long sid, String room) {
         if (Looper.myLooper() == Looper.getMainLooper()) return START_NOT_FOREGROUND;
         AudioSession session = new AudioSession(sid, room);
+        AudioSession prior;
         synchronized (this) {
             if (activity.get() != owner) return START_CANCELLED;
             if (current != null) stopLocked(current);
+            prior = previousClosing;
             current = session;
             state = State.STARTING;
         }
+        // Check validity AFTER registering `current` so any concurrent cancel either
+        // already invalidated Rust state (caught here) or now sees `current == session`.
+        if (!WalkieActivity.isVoiceSessionValid(sid)) return abort(session, START_CANCELLED);
         FutureTask<Integer> submission = new FutureTask<>(() -> submitStart(owner, session));
         main.post(submission);
-        Future<?> setup = null;
+        FutureTask<Void> setup = null;
+        Thread setupThread = null;
         try {
             int result = submission.get(5, TimeUnit.SECONDS);
             if (result != START_OK) return abort(session, result);
             boolean acknowledged = session.promotion.await(5, TimeUnit.SECONDS);
+            if (prior != null) {
+                // Wait briefly for normal sequential cleanup; quarantine a wedged HAL after 1s.
+                prior.closed.await(1, TimeUnit.SECONDS);
+            }
+            if (!WalkieActivity.isVoiceSessionValid(sid)) return abort(session, START_CANCELLED);
             synchronized (this) {
                 if (current != session) return START_CANCELLED;
                 if (!acknowledged || session.service == null) return abort(session, START_FGS_DENIED);
-                setup = devices.submit(session::open);
             }
+            setup = new FutureTask<>(() -> { session.open(); return null; });
+            setupThread = new Thread(setup, "walkie-open-" + sid);
+            setupThread.setDaemon(true);
+            setupThread.start();
             setup.get(5, TimeUnit.SECONDS);
             synchronized (this) {
                 if (current != session) return START_CANCELLED;
@@ -172,6 +189,7 @@ public final class WalkieVoiceEngine {
         } finally {
             submission.cancel(false);
             if (setup != null && !setup.isDone()) setup.cancel(true);
+            if (setupThread != null && setupThread.isAlive()) setupThread.interrupt();
         }
     }
 
@@ -198,7 +216,7 @@ public final class WalkieVoiceEngine {
 
     synchronized boolean acceptsAction(long sid, String token, boolean micAction) {
         return matches(sid) && current.actionToken.equals(token)
-                && (!micAction || (state == State.ACTIVE && current.phase >= PHASE_CONNECTED));
+                && (!micAction || (state == State.ACTIVE && current.phase >= PHASE_CONNECTING));
     }
 
     synchronized boolean isAudioRunning(long sid) {
@@ -212,17 +230,28 @@ public final class WalkieVoiceEngine {
     private void stopLocked(AudioSession session) {
         state = State.STOPPING;
         current = null;
+        previousClosing = session;
         session.active.set(false);
         session.promotion.countDown();
         // An unacknowledged start must still promote, then reject its stale ID.
         if (session.service != null) main.post(() -> session.service.stopIfMatching(session.sessionId));
         main.post(this::updateNetwork);
-        devices.execute(() -> {
-            session.close();
-            synchronized (this) {
-                if (current == null) state = State.IDLE;
+        // Immediately release locks, callbacks, focus and audio mode off any wedged HAL thread.
+        resources.execute(session::releaseSystemResources);
+        Thread closer = new Thread(() -> {
+            try {
+                session.closeDevices();
+            } finally {
+                session.releaseSystemResources();
+                session.closed.countDown();
+                synchronized (WalkieVoiceEngine.this) {
+                    if (current == null) state = State.IDLE;
+                    if (previousClosing == session) previousClosing = null;
+                }
             }
-        });
+        }, "walkie-close-" + session.sessionId);
+        closer.setDaemon(true);
+        closer.start();
     }
 
     void stopAllOnActivityDestroy() { stopAudio(0); }
@@ -271,8 +300,8 @@ public final class WalkieVoiceEngine {
 
         String text() {
             if (phase == PHASE_STARTING) return "Starting voice…";
-            if (phase == PHASE_CONNECTING) return "Connecting…";
-            String prefix = phase == PHASE_INTERRUPTED ? "Reconnecting…" : "Connected";
+            String prefix = phase == PHASE_CONNECTING ? "Connecting…"
+                    : phase == PHASE_INTERRUPTED ? "Reconnecting…" : "Connected";
             return prefix + (silenced ? " · Mic paused by system" : muted ? " · Mic muted" : " · Mic live");
         }
     }
@@ -353,7 +382,9 @@ public final class WalkieVoiceEngine {
         final String actionToken = UUID.randomUUID().toString();
         int phase = PHASE_STARTING;
         final CountDownLatch promotion = new CountDownLatch(1);
+        final CountDownLatch closed = new CountDownLatch(1);
         final AtomicBoolean active = new AtomicBoolean(true);
+        final Object resourceLock = new Object();
         final Map<String, ArrayDeque<short[]>> peers = new HashMap<>();
         final Map<String, Long> lastSeen = new HashMap<>();
         String room;
@@ -364,14 +395,14 @@ public final class WalkieVoiceEngine {
         AudioFocusRequest focus;
         PowerManager.WakeLock wake;
         WifiManager.WifiLock wifi;
-        boolean ownsAudioMode, ownsRoute, previousSpeaker;
+        boolean ownsAudioMode, ownsRoute, ownsSco, previousSpeaker;
         AudioDeviceInfo previousDevice;
         AudioDeviceCallback routes;
         AudioManager.AudioRecordingCallback recording;
-        AudioRecord recorder;
-        AudioTrack player;
-        AcousticEchoCanceler echoCanceler;
-        Thread captureThread, playbackThread;
+        volatile AudioRecord recorder;
+        volatile AudioTrack player;
+        volatile AcousticEchoCanceler echoCanceler;
+        volatile Thread captureThread, playbackThread;
 
         AudioSession(long sid, String room) {
             sessionId = sid;
@@ -380,31 +411,40 @@ public final class WalkieVoiceEngine {
 
         void open() {
             if (!active.get()) return;
-            manager = appContext.getSystemService(AudioManager.class);
+            AudioManager audio = appContext.getSystemService(AudioManager.class);
             AudioAttributes speech = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
-            focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(speech)
                     .setOnAudioFocusChangeListener(change -> { /* Games may take focus. */ }, main)
                     .build();
-            if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                Log.w(TAG, "Audio focus denied, checking recording availability");
-            }
-            if (Build.VERSION.SDK_INT >= 31) previousDevice = manager.getCommunicationDevice();
-            else previousSpeaker = manager.isSpeakerphoneOn();
-            manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-            ownsAudioMode = true;
-            route();
-            routes = new AudioDeviceCallback() {
-                private void changed() {
-                    devices.execute(() -> { if (active.get()) safely(AudioSession.this::route); });
+            synchronized (resourceLock) {
+                if (!active.get()) return;
+                manager = audio;
+                focus = req;
+                if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    Log.w(TAG, "Audio focus denied, checking recording availability");
                 }
-                @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) { changed(); }
-                @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) { changed(); }
-            };
-            manager.registerAudioDeviceCallback(routes, main);
-            if (!active.get()) return;
+                if (Build.VERSION.SDK_INT >= 31) previousDevice = manager.getCommunicationDevice();
+                else previousSpeaker = manager.isSpeakerphoneOn();
+                manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                ownsAudioMode = true;
+                routeLocked();
+                routes = new AudioDeviceCallback() {
+                    private void changed() {
+                        resources.execute(() -> {
+                            synchronized (resourceLock) {
+                                if (active.get() && manager != null) safely(AudioSession.this::routeLocked);
+                            }
+                        });
+                    }
+                    @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) { changed(); }
+                    @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) { changed(); }
+                };
+                manager.registerAudioDeviceCallback(routes, main);
+            }
+            if (!active.get()) { releaseSystemResources(); return; }
 
             int format = AudioFormat.ENCODING_PCM_16BIT;
             int input = AudioFormat.CHANNEL_IN_MONO, output = AudioFormat.CHANNEL_OUT_MONO;
@@ -413,17 +453,21 @@ public final class WalkieVoiceEngine {
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("No microphone");
             int audioId = recorder.getAudioSessionId();
             if (Build.VERSION.SDK_INT >= 29) {
-                recording = new AudioManager.AudioRecordingCallback() {
-                    @Override public void onRecordingConfigChanged(List<AudioRecordingConfiguration> configs) {
-                        for (AudioRecordingConfiguration config : configs) {
-                            if (config.getClientAudioSessionId() == audioId) {
-                                setSilenced(AudioSession.this, config.isClientSilenced());
-                                return;
+                synchronized (resourceLock) {
+                    if (active.get() && manager != null) {
+                        recording = new AudioManager.AudioRecordingCallback() {
+                            @Override public void onRecordingConfigChanged(List<AudioRecordingConfiguration> configs) {
+                                for (AudioRecordingConfiguration config : configs) {
+                                    if (config.getClientAudioSessionId() == audioId) {
+                                        setSilenced(AudioSession.this, config.isClientSilenced());
+                                        return;
+                                    }
+                                }
                             }
-                        }
+                        };
+                        manager.registerAudioRecordingCallback(recording, main);
                     }
-                };
-                manager.registerAudioRecordingCallback(recording, main);
+                }
             }
             safely(() -> {
                 if (AcousticEchoCanceler.isAvailable()) {
@@ -437,7 +481,7 @@ public final class WalkieVoiceEngine {
                     .setBufferSizeInBytes(Math.max(1920, AudioTrack.getMinBufferSize(16000, output, format)))
                     .setTransferMode(AudioTrack.MODE_STREAM).build();
             if (player.getState() != AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("No output");
-            if (!active.get()) return;
+            if (!active.get()) { closeDevices(); releaseSystemResources(); return; }
             player.play();
             recorder.startRecording();
             if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING
@@ -448,19 +492,25 @@ public final class WalkieVoiceEngine {
             playbackThread = audioThread("walkie-speaker", this::playback);
             captureThread.start();
             playbackThread.start();
-            // Don't hold power locks across potentially blocking device setup.
-            if (!active.get()) return;
-            wake = appContext.getSystemService(PowerManager.class)
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "walkie:voice");
-            wake.setReferenceCounted(false);
-            wake.acquire();
-            safely(() -> {
-                int mode = Build.VERSION.SDK_INT >= 34 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                wifi = appContext.getSystemService(WifiManager.class).createWifiLock(mode, "walkie:voice");
-                wifi.setReferenceCounted(false);
-                wifi.acquire();
-            });
+            // Acquire power locks only after device setup succeeds and while still active.
+            synchronized (resourceLock) {
+                if (!active.get()) {
+                    // Closed concurrently right before acquiring locks; fall through to cleanup.
+                } else {
+                    wake = appContext.getSystemService(PowerManager.class)
+                            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "walkie:voice");
+                    wake.setReferenceCounted(false);
+                    wake.acquire();
+                    safely(() -> {
+                        int mode = Build.VERSION.SDK_INT >= 34 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        wifi = appContext.getSystemService(WifiManager.class).createWifiLock(mode, "walkie:voice");
+                        wifi.setReferenceCounted(false);
+                        wifi.acquire();
+                    });
+                }
+            }
+            if (!active.get()) { closeDevices(); releaseSystemResources(); }
         }
 
         boolean wired(AudioDeviceInfo device) {
@@ -470,7 +520,7 @@ public final class WalkieVoiceEngine {
                     || type == AudioDeviceInfo.TYPE_USB_HEADSET;
         }
 
-        void route() {
+        void routeLocked() {
             if (Build.VERSION.SDK_INT >= 31) {
                 AudioDeviceInfo headset = null, speaker = null;
                 for (AudioDeviceInfo device : manager.getAvailableCommunicationDevices()) {
@@ -491,13 +541,38 @@ public final class WalkieVoiceEngine {
                     ownsRoute = false;
                 }
             } else {
-                boolean speaker = true;
+                boolean hasWired = false, hasSco = false;
                 for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                    if (wired(device)) { speaker = false; break; }
+                    if (wired(device)) hasWired = true;
+                    else if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) hasSco = true;
                 }
-                if (manager.isSpeakerphoneOn() != speaker) {
-                    manager.setSpeakerphoneOn(speaker);
-                    ownsRoute = true;
+                if (hasWired) {
+                    if (ownsSco) {
+                        safely(() -> { manager.setBluetoothScoOn(false); manager.stopBluetoothSco(); });
+                        ownsSco = false;
+                    }
+                    if (manager.isSpeakerphoneOn()) {
+                        manager.setSpeakerphoneOn(false);
+                        ownsRoute = true;
+                    }
+                } else if (hasSco && manager.isBluetoothScoAvailableOffCall()) {
+                    if (manager.isSpeakerphoneOn()) {
+                        manager.setSpeakerphoneOn(false);
+                        ownsRoute = true;
+                    }
+                    if (!ownsSco) {
+                        safely(() -> { manager.startBluetoothSco(); manager.setBluetoothScoOn(true); });
+                        ownsSco = true;
+                    }
+                } else {
+                    if (ownsSco) {
+                        safely(() -> { manager.setBluetoothScoOn(false); manager.stopBluetoothSco(); });
+                        ownsSco = false;
+                    }
+                    if (!manager.isSpeakerphoneOn()) {
+                        manager.setSpeakerphoneOn(true);
+                        ownsRoute = true;
+                    }
                 }
             }
         }
@@ -571,43 +646,90 @@ public final class WalkieVoiceEngine {
             }
         }
 
-        void close() {
-            active.set(false);
-            // Release power before calling into a potentially wedged native device.
-            try {
-                safely(() -> { if (wake != null && wake.isHeld()) wake.release(); });
-            } finally {
-                safely(() -> { if (wifi != null && wifi.isHeld()) wifi.release(); });
+        void releaseSystemResources() {
+            synchronized (resourceLock) {
+                try {
+                    if (wake != null) {
+                        PowerManager.WakeLock lock = wake;
+                        wake = null;
+                        safely(() -> { if (lock.isHeld()) lock.release(); });
+                    }
+                } finally {
+                    if (wifi != null) {
+                        WifiManager.WifiLock lock = wifi;
+                        wifi = null;
+                        safely(() -> { if (lock.isHeld()) lock.release(); });
+                    }
+                }
+                AudioManager audio = manager;
+                if (audio != null) {
+                    if (routes != null) {
+                        AudioDeviceCallback cb = routes;
+                        routes = null;
+                        safely(() -> audio.unregisterAudioDeviceCallback(cb));
+                    }
+                    if (recording != null) {
+                        AudioManager.AudioRecordingCallback cb = recording;
+                        recording = null;
+                        safely(() -> audio.unregisterAudioRecordingCallback(cb));
+                    }
+                    if (focus != null) {
+                        AudioFocusRequest req = focus;
+                        focus = null;
+                        safely(() -> audio.abandonAudioFocusRequest(req));
+                    }
+                    if (ownsSco) {
+                        ownsSco = false;
+                        safely(() -> { audio.setBluetoothScoOn(false); audio.stopBluetoothSco(); });
+                    }
+                    if (ownsRoute) {
+                        ownsRoute = false;
+                        if (Build.VERSION.SDK_INT >= 31) safely(audio::clearCommunicationDevice);
+                        else safely(() -> audio.setSpeakerphoneOn(previousSpeaker));
+                    }
+                    if (ownsAudioMode) {
+                        ownsAudioMode = false;
+                        safely(() -> audio.setMode(AudioManager.MODE_NORMAL));
+                    }
+                }
             }
-            try {
-                if (recorder != null) safely(recorder::stop);
-                if (player != null) {
-                    safely(player::pause);
-                    safely(player::flush);
-                    safely(player::stop);
+        }
+
+        void closeDevices() {
+            active.set(false);
+            AudioRecord input = recorder;
+            AudioTrack output = player;
+            AcousticEchoCanceler aec = echoCanceler;
+            Thread capture = captureThread;
+            Thread playback = playbackThread;
+            if (input != null) safely(input::stop);
+            if (output != null) {
+                safely(output::pause);
+                safely(output::flush);
+                safely(output::stop);
+            }
+            for (Thread thread : new Thread[]{capture, playback}) {
+                if (thread == null) continue;
+                try { thread.join(500); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            // A stuck native read/write retains its device until the thread exits.
+            if (capture == null || !capture.isAlive()) {
+                synchronized (resourceLock) {
+                    if (echoCanceler == aec) echoCanceler = null;
+                    else aec = null;
+                    if (recorder == input) recorder = null;
+                    else input = null;
                 }
-                for (Thread thread : new Thread[]{captureThread, playbackThread}) {
-                    if (thread == null) continue;
-                    try { thread.join(500); }
-                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (aec != null) safely(aec::release);
+                if (input != null) safely(input::release);
+            }
+            if (playback == null || !playback.isAlive()) {
+                synchronized (resourceLock) {
+                    if (player == output) player = null;
+                    else output = null;
                 }
-                // A stuck native read/write retains its device until the thread exits.
-                if (captureThread == null || !captureThread.isAlive()) {
-                    if (echoCanceler != null) safely(echoCanceler::release);
-                    if (recorder != null) safely(recorder::release);
-                }
-                if (player != null && (playbackThread == null || !playbackThread.isAlive())) {
-                    safely(player::release);
-                }
-            } finally {
-                if (routes != null) safely(() -> manager.unregisterAudioDeviceCallback(routes));
-                if (recording != null) safely(() -> manager.unregisterAudioRecordingCallback(recording));
-                if (focus != null) safely(() -> manager.abandonAudioFocusRequest(focus));
-                if (ownsRoute) {
-                    if (Build.VERSION.SDK_INT >= 31) safely(manager::clearCommunicationDevice);
-                    else safely(() -> manager.setSpeakerphoneOn(previousSpeaker));
-                }
-                if (ownsAudioMode) safely(() -> manager.setMode(AudioManager.MODE_NORMAL));
+                if (output != null) safely(output::release);
             }
         }
     }

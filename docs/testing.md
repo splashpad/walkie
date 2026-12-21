@@ -36,8 +36,9 @@ Verify actual audio with the other participant throughout.
 
 - **Permissions and startup.** On a fresh install, deny microphone access and
   confirm no recording, room or service starts. Grant it and rejoin muted.
-  On Android 13+, check the combined request and the separate notification
-  request when microphone access already exists. Denying notifications must
+  On Android 13+, verify microphone permission is requested on first join and
+  notification permission is requested once separately after service start.
+  Denying notifications must
   neither cancel the join nor repeat the prompt. Granting them during a call
   should expose current controls. Test a join delayed until after Home, failed
   or delayed promotion beyond five seconds, cancellation during startup and

@@ -493,31 +493,73 @@ fn valid_server(value: &str) -> Result<String, String> {
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
-// Reserve credential ownership at the user's action, before any queued HTTP.
-// A consumed invite outlives its Activity. Replacing the file and advancing
-// the epoch share a lock, so a late response cannot undo a later sign-out.
-static CREDENTIAL_EPOCH: Mutex<u64> = Mutex::new(0);
-fn next_credential_epoch() -> u64 {
-    let mut epoch = CREDENTIAL_EPOCH.lock().unwrap();
-    *epoch += 1;
-    *epoch
+// Track enrollment attempts separately from committed credentials and explicit
+// sign-outs. A failed retry on a recreated Activity must not discard an older
+// in-flight enrollment whose single-use invite the server already consumed,
+// while a committed replacement sign-in or explicit sign-out always wins.
+struct CredentialState {
+    next_op: u64,
+    committed_epoch: u64,
+    logout_epoch: u64,
 }
-fn save_credentials(epoch: u64, path: &PathBuf, session: &Session) -> Result<(), String> {
-    let owner = CREDENTIAL_EPOCH.lock().unwrap();
-    if epoch != *owner {
+static CREDENTIAL_STATE: Mutex<CredentialState> = Mutex::new(CredentialState {
+    next_op: 0,
+    committed_epoch: 0,
+    logout_epoch: 0,
+});
+fn begin_enrollment() -> u64 {
+    let mut state = CREDENTIAL_STATE.lock().unwrap();
+    state.next_op += 1;
+    state.next_op
+}
+fn enrollment_valid(op: u64) -> bool {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    op > state.logout_epoch && op > state.committed_epoch
+}
+fn committed_credential_epoch() -> u64 {
+    CREDENTIAL_STATE.lock().unwrap().committed_epoch
+}
+fn commit_enrollment(op: u64, path: &PathBuf, session: &Session) -> Result<(), String> {
+    let mut state = CREDENTIAL_STATE.lock().unwrap();
+    if op <= state.logout_epoch || op <= state.committed_epoch {
         return Err("Sign-in superseded.".into());
     }
-    write_state(None, path, session)
+    write_state(None, path, session)?;
+    state.committed_epoch = op;
+    Ok(())
+}
+fn begin_logout() -> u64 {
+    let mut state = CREDENTIAL_STATE.lock().unwrap();
+    state.next_op += 1;
+    let op = state.next_op;
+    state.logout_epoch = op;
+    state.committed_epoch = op;
+    op
+}
+fn commit_logout_durable(
+    op: u64,
+    session_path: &PathBuf,
+    cache_path: &PathBuf,
+    pending_path: &PathBuf,
+) -> Result<bool, String> {
+    let state = CREDENTIAL_STATE.lock().unwrap();
+    if state.committed_epoch > op {
+        return Ok(false);
+    }
+    write_state(None, session_path, &Session::default())?;
+    let _ = write_state(None, cache_path, &State::default());
+    let _ = write_state(None, pending_path, &Option::<Pending>::None);
+    Ok(true)
 }
 // The credential commit is independent of the Activity. Only subsequent
 // UI and cache updates are scoped to the Activity that made the request.
 fn complete_enrollment(
     lifetime: &Lifetime,
-    epoch: u64,
+    op: u64,
     path: &PathBuf,
     session: &Session,
 ) -> Result<bool, ApiError> {
-    save_credentials(epoch, path, session).map_err(ApiError::client)?;
+    commit_enrollment(op, path, session).map_err(ApiError::client)?;
     Ok(!lifetime.stopped())
 }
 
@@ -570,6 +612,7 @@ fn cancel_voice(lifetime: &Lifetime, w: &AppWindow) {
     w.set_joining_voice(false);
     w.set_in_voice(false);
     w.set_mic_on(false);
+    w.set_participants(ModelRc::default());
     w.set_voice_status(MUTED_START.into());
 }
 
@@ -589,7 +632,7 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     let t = tx.clone();
     app.on_join(move |s, n, i| {
         let _ = t.send(Command::Join(
-            next_credential_epoch(),
+            begin_enrollment(),
             s.into(),
             n.into(),
             i.into(),
@@ -598,7 +641,7 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     let t = tx.clone();
     app.on_parent_sign_in(move |s, token| {
         let _ = t.send(Command::ParentSignIn(
-            next_credential_epoch(),
+            begin_enrollment(),
             s.into(),
             token.into(),
         ));
@@ -635,12 +678,25 @@ fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
     });
     let t = tx.clone();
     let logout = lifetime.clone();
+    let logout_dir = data_dir.clone();
     let ui = app.as_weak();
     app.on_sign_out(move || {
         if let Some(w) = ui.upgrade() {
             cancel_voice(&logout, &w);
         }
-        let _ = t.send(Command::Logout(next_credential_epoch()));
+        let op = begin_logout();
+        let dir = logout_dir.clone();
+        // Erase credentials on a dedicated thread so Activity destruction behind
+        // a blocked HTTP request can never silently drop sign-out.
+        std::thread::spawn(move || {
+            let _ = commit_logout_durable(
+                op,
+                &dir.join("session.json"),
+                &dir.join("cache.json"),
+                &dir.join("outgoing.json"),
+            );
+        });
+        let _ = t.send(Command::Logout(op));
     });
     let t = tx.clone();
     let ui = app.as_weak();
@@ -946,6 +1002,7 @@ fn worker(
         });
     }
     let mut last_poll = Instant::now() - Duration::from_secs(10);
+    let mut seen_credential_epoch = committed_credential_epoch();
     let lifetime_id = ui.lifetime.id;
     let mut voice = WorkerVoice::new(mic.clone(), room.clone());
     let voice_lifecycle = VOICE_LIFECYCLE.get_or_init(Default::default);
@@ -975,9 +1032,7 @@ fn worker(
                 teardown_voice(&ui, &mut voice, MUTED_START);
                 break;
             }
-            Ok(Command::Join(epoch, ..) | Command::ParentSignIn(epoch, ..))
-                if epoch != *CREDENTIAL_EPOCH.lock().unwrap() =>
-            {
+            Ok(Command::Join(op, ..) | Command::ParentSignIn(op, ..)) if !enrollment_valid(op) => {
                 continue
             }
             Ok(Command::Join(epoch, server, name, invite)) => {
@@ -1012,6 +1067,7 @@ fn worker(
                     if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
                         return Ok(());
                     }
+                    seen_credential_epoch = epoch;
                     // Adopt the consumed invitation immediately, even if the next fetch fails.
                     session = new_session.clone();
                     state = State {
@@ -1053,6 +1109,7 @@ fn worker(
                     if !complete_enrollment(&ui.lifetime, epoch, &session_path, &new_session)? {
                         return Ok(());
                     }
+                    seen_credential_epoch = epoch;
                     session = new_session;
                     state = new_state;
                     admin_state =
@@ -1165,23 +1222,26 @@ fn worker(
                 channel = ch;
                 render(&ui, &state, &mut channel);
             }
-            Ok(Command::Logout(epoch)) => {
+            Ok(Command::Logout(op)) => {
                 teardown_voice(&ui, &mut voice, MUTED_START);
                 // Atomically erase credentials before reporting a successful sign-out.
-                if let Err(e) = save_credentials(epoch, &session_path, &Session::default()) {
-                    status(
-                        &ui,
-                        format!("Couldn't clear this device: {e}. Try sign out again."),
-                    );
-                    continue;
+                match commit_logout_durable(op, &session_path, &cache_path, &pending_path) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(e) => {
+                        status(
+                            &ui,
+                            format!("Couldn't clear this device: {e}. Try sign out again."),
+                        );
+                        continue;
+                    }
                 }
+                seen_credential_epoch = committed_credential_epoch();
                 session = Session::default();
                 state = State::default();
                 admin_state = admin::AdminState::default();
                 admin_message_channel.clear();
                 pending = None;
-                let _ = save(&ui.lifetime, &cache_path, &state);
-                let _ = save(&ui.lifetime, &pending_path, &pending);
                 update(&ui, |w| {
                     w.set_busy(false);
                     w.set_has_pending(false);
@@ -1638,6 +1698,7 @@ fn worker(
                 voice.voice_status_text = match event {
                     Connecting => "Connecting…".into(),
                     Connected => "Room joined — waiting for peers".into(),
+                    Interrupted => "Voice interrupted. Reconnecting…".into(),
                     PeerJoined(_) => "Voice connected".into(),
                     PeerLeft(_) => "Someone left.".into(),
                     PeerMuted(_, _) => continue,
@@ -1661,6 +1722,26 @@ fn worker(
         }
         if ui.lifetime.stopped() {
             continue;
+        }
+        if session.token.is_empty() {
+            let current_epoch = committed_credential_epoch();
+            if current_epoch > seen_credential_epoch {
+                seen_credential_epoch = current_epoch;
+                let restored: Session = load(&session_path);
+                if !restored.token.is_empty() {
+                    session = restored;
+                    last_poll = Instant::now() - Duration::from_secs(10);
+                    let server = session.server.clone();
+                    update(&ui, move |w| {
+                        w.set_connected(true);
+                        w.set_server_url(server.into());
+                        w.set_busy(false);
+                        w.set_invite("".into());
+                        w.set_parent_token("".into());
+                        w.set_status("".into());
+                    });
+                }
+            }
         }
         if !session.token.is_empty() && last_poll.elapsed() >= Duration::from_secs(2) {
             last_poll = Instant::now();
@@ -1740,9 +1821,12 @@ fn force_sign_out(
     admin_message_channel.clear();
     *pending = None;
     {
-        let mut epoch = CREDENTIAL_EPOCH.lock().unwrap();
+        let mut state = CREDENTIAL_STATE.lock().unwrap();
         if !ui.lifetime.stopped() {
-            *epoch += 1;
+            state.next_op += 1;
+            let op = state.next_op;
+            state.logout_epoch = op;
+            state.committed_epoch = op;
             let _ = write_state(None, session_path, session);
         }
     }
@@ -1867,12 +1951,17 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_survives_activity_shutdown_but_logout_and_new_enrollment_win() {
+    fn enrollment_survives_activity_shutdown_and_failed_retry_while_logout_and_commit_win() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("session.json");
+        let cache = dir.join("cache.json");
+        let pending_file = dir.join("outgoing.json");
         let lifetime = Lifetime::new();
-        let enrollment = next_credential_epoch();
+        let enrollment = begin_enrollment();
+        // A recreated Activity retries and fails (403 on consumed invite) without committing.
+        let failed_retry = begin_enrollment();
+        assert!(failed_retry > enrollment);
         let old = Session {
             server: "https://example.org".into(),
             token: "consumed".into(),
@@ -1888,13 +1977,18 @@ mod tests {
         tx.send(old.clone()).unwrap();
         assert!(!worker.join().unwrap().unwrap());
         assert_eq!(load::<Session>(&file).token, old.token);
-        let logout = next_credential_epoch();
-        save_credentials(logout, &file, &Session::default()).unwrap();
+
+        // Explicit logout durably erases credentials even after Activity shutdown.
+        let logout = begin_logout();
+        assert!(commit_logout_durable(logout, &file, &cache, &pending_file).unwrap());
+        assert!(load::<Session>(&file).token.is_empty());
         assert!(complete_enrollment(&lifetime, enrollment, &file, &old).is_err());
         assert!(load::<Session>(&file).token.is_empty());
-        let pending = next_credential_epoch();
-        let newer = next_credential_epoch();
-        save_credentials(
+
+        // A newer committed enrollment still supersedes an older in-flight attempt.
+        let pending = begin_enrollment();
+        let newer = begin_enrollment();
+        commit_enrollment(
             newer,
             &file,
             &Session {
@@ -1906,6 +2000,16 @@ mod tests {
         assert!(complete_enrollment(&lifetime, pending, &file, &old).is_err());
         assert_eq!(load::<Session>(&file).token, "parent");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn post_registration_validity_catches_cancel_before_java_start() {
+        let lifetime = Lifetime::new();
+        let join_gen = lifetime.request_join().unwrap();
+        assert!(lifetime.owns_join(join_gen));
+        // Simulates cancel occurring between Rust `valid()` and Java `startAudio()` registration.
+        lifetime.cancel_join();
+        assert!(!lifetime.owns_join(join_gen));
     }
 
     #[test]

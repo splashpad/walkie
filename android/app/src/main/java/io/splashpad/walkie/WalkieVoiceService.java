@@ -10,8 +10,6 @@ import android.util.Log;
 import java.util.HashSet;
 import java.util.Set;
 
-import static io.splashpad.walkie.WalkieVoiceEngine.PHASE_CONNECTED;
-
 /** All service state and notification publication are confined to the main looper. */
 public final class WalkieVoiceService extends Service {
     static final String ACTION_START = "io.splashpad.walkie.START";
@@ -71,7 +69,7 @@ public final class WalkieVoiceService extends Service {
                 .setContentTitle(notice.room == null || notice.room.isEmpty()
                         ? "Walkie voice" : "Walkie · " + notice.room)
                 .setContentText(notice.text());
-        if (notice.phase >= PHASE_CONNECTED) {
+        if (notice.phase >= WalkieVoiceEngine.PHASE_CONNECTING) {
             builder.addAction(notice.muted ? action(sid, notice.actionToken, ACTION_UNMUTE, "Unmute")
                     : action(sid, notice.actionToken, ACTION_MUTE, "Mute"));
         }

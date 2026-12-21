@@ -17,6 +17,7 @@ public class WalkieActivity extends NativeActivity {
     static native void onSetMicMuted(long sessionId, boolean muted);
     static native void onLeaveVoice(long sessionId);
     static native void onAudioLost(long sessionId);
+    static native boolean isVoiceSessionValid(long sessionId);
     static native void onActivityResumed();
     static native void onActivityPaused();
     static native void onActivityDestroyed();

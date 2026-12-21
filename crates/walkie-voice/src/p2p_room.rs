@@ -855,9 +855,7 @@ fn interrupt_media(
     suspend(roster, slots, status);
     if !*interrupted {
         *interrupted = true;
-        status(VoiceStatus::Error(
-            "Voice interrupted. Reconnecting…".into(),
-        ));
+        status(VoiceStatus::Interrupted);
     }
 }
 

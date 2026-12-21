@@ -1062,7 +1062,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 12px;
                         Text {
-                            text: "Voice requires the app to stay open.";
+                            text: "Voice continues when you switch apps or lock your phone. Mute or leave to stop sharing audio.";
                             color: #8ba0aa;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -2527,7 +2527,9 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            for person in root.participants: Rectangle {
+                            if root.in-voice: VerticalLayout {
+                                spacing: 12px;
+                                for person in root.participants: Rectangle {
                                 height: 82px;
                                 border-radius: 14px;
                                 background: person.speaking
@@ -2643,6 +2645,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                }
                                 }
                             }
                         }

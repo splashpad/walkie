@@ -22,6 +22,7 @@ const PRESENCE_TRACK: &str = "walkie.presence.v1";
 pub enum VoiceStatus {
     Connecting,
     Connected,
+    Interrupted,
     PeerJoined(String),
     PeerLeft(String),
     PeerMuted(String, bool),
