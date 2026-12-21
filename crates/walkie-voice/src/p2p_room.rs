@@ -58,6 +58,41 @@ struct PollWithdraw {
     withdraw: bool,
 }
 
+#[derive(Default)]
+struct WithdrawalState {
+    withdrawn: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollAction {
+    Advertise,
+    Withdraw,
+    Skip,
+}
+
+impl WithdrawalState {
+    fn next_action(&mut self, empty_routes: bool) -> PollAction {
+        if empty_routes {
+            if self.withdrawn {
+                PollAction::Skip
+            } else {
+                PollAction::Withdraw
+            }
+        } else {
+            // Reset before awaiting the response: if the server accepts recovered
+            // routes and the response is lost, a subsequent route loss must withdraw.
+            self.withdrawn = false;
+            PollAction::Advertise
+        }
+    }
+
+    fn finish_withdraw(&mut self, succeeded: bool) {
+        if succeeded {
+            self.withdrawn = true;
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 struct LocalRoutes {
     addresses: Vec<String>,
@@ -761,7 +796,7 @@ async fn run(
         ensure!(hex(&joined.session_id, 32), "invalid session id");
         session = joined.session_id.clone();
         let mut lease = apply_snapshot(&allowed, joined, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
-        let mut withdrawn = false;
+        let mut withdrawal = WithdrawalState::default();
         status(VoiceStatus::Connected);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -795,24 +830,29 @@ async fn run(
                             current.addresses.len(), peer.home_relay_status_summary());
                         local = current;
                     }
-                    if local.is_empty() {
-                        // Clear stale relay/address offers on the server without
-                        // extending the lease until a usable route returns.
-                        suspend(&roster, &mut slots, &status);
-                        pairs.abort_all();
-                        if withdrawn {
+                    match withdrawal.next_action(local.is_empty()) {
+                        PollAction::Skip => {
+                            suspend(&roster, &mut slots, &status);
+                            pairs.abort_all();
                             continue;
                         }
-                        let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
-                        let body = PollWithdraw { session_id: session.clone(), withdraw: true };
-                        polls.spawn(async move {
-                            let started = Instant::now();
-                            let response = request::<Snapshot, _>(
-                                &client, &base, &token, "api/voice/p2p/poll", &body
-                            ).await;
-                            (started, true, response)
-                        });
-                        continue;
+                        PollAction::Withdraw => {
+                            // Clear stale relay/address offers on the server without
+                            // extending the lease until a usable route returns.
+                            suspend(&roster, &mut slots, &status);
+                            pairs.abort_all();
+                            let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
+                            let body = PollWithdraw { session_id: session.clone(), withdraw: true };
+                            polls.spawn(async move {
+                                let started = Instant::now();
+                                let response = request::<Snapshot, _>(
+                                    &client, &base, &token, "api/voice/p2p/poll", &body
+                                ).await;
+                                (started, true, response)
+                            });
+                            continue;
+                        }
+                        PollAction::Advertise => {}
                     }
                     let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
                     let body = Poll { session_id: session.clone(), routes: local.clone() };
@@ -829,15 +869,17 @@ async fn run(
                     let (started, is_withdraw, snapshot) = result?;
                     ensure!(Instant::now() < lease, "signaling lease expired");
                     match snapshot {
-                        Ok(_) if is_withdraw => withdrawn = true,
+                        Ok(_) if is_withdraw => withdrawal.finish_withdraw(true),
                         Ok(snapshot) => {
-                            withdrawn = false;
                             lease = apply_snapshot(
                                 &allowed, snapshot, &session, &config.channel_id, started,
                                 &roster, &mut slots, &status
                             )?;
                         }
                         Err(error) if transient(&error) => {
+                            if is_withdraw {
+                                withdrawal.finish_withdraw(false);
+                            }
                             log::warn!("voice signaling unavailable, suspending media");
                             suspend(&roster, &mut slots, &status);
                             pairs.abort_all();
@@ -1358,5 +1400,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn withdrawal_rearms_before_recovery_response_even_if_response_is_lost() {
+        let mut state = WithdrawalState::default();
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
+        state.finish_withdraw(false);
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
+        state.finish_withdraw(true);
+        assert_eq!(state.next_action(true), PollAction::Skip);
+        // Recovery poll starts, then its response is lost before arrival.
+        assert_eq!(state.next_action(false), PollAction::Advertise);
+        // Losing routes again must still withdraw the server-accepted offer.
+        assert_eq!(state.next_action(true), PollAction::Withdraw);
     }
 }
