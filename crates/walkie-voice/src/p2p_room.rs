@@ -52,6 +52,11 @@ struct Poll {
     #[serde(flatten)]
     routes: LocalRoutes,
 }
+#[derive(Serialize)]
+struct PollWithdraw {
+    session_id: String,
+    withdraw: bool,
+}
 
 #[derive(Clone, PartialEq, Serialize)]
 struct LocalRoutes {
@@ -756,6 +761,7 @@ async fn run(
         ensure!(hex(&joined.session_id, 32), "invalid session id");
         session = joined.session_id.clone();
         let mut lease = apply_snapshot(&allowed, joined, &session, &config.channel_id, started, &roster, &mut slots, &status)?;
+        let mut withdrawn = false;
         status(VoiceStatus::Connected);
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -790,10 +796,22 @@ async fn run(
                         local = current;
                     }
                     if local.is_empty() {
-                        // No valid offer during handoff. Do not renew an empty
-                        // route or turn a temporary loss into an HTTP 400.
+                        // Clear stale relay/address offers on the server without
+                        // extending the lease until a usable route returns.
                         suspend(&roster, &mut slots, &status);
                         pairs.abort_all();
+                        if withdrawn {
+                            continue;
+                        }
+                        let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
+                        let body = PollWithdraw { session_id: session.clone(), withdraw: true };
+                        polls.spawn(async move {
+                            let started = Instant::now();
+                            let response = request::<Snapshot, _>(
+                                &client, &base, &token, "api/voice/p2p/poll", &body
+                            ).await;
+                            (started, true, response)
+                        });
                         continue;
                     }
                     let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
@@ -804,17 +822,21 @@ async fn run(
                         let response = request::<Snapshot, _>(
                             &client, &base, &token, "api/voice/p2p/poll", &body
                         ).await;
-                        (started, response)
+                        (started, false, response)
                     });
                 },
                 Some(result) = polls.join_next(), if !polls.is_empty() => {
-                    let (started, snapshot) = result?;
+                    let (started, is_withdraw, snapshot) = result?;
                     ensure!(Instant::now() < lease, "signaling lease expired");
                     match snapshot {
-                        Ok(snapshot) => lease = apply_snapshot(
-                            &allowed, snapshot, &session, &config.channel_id, started,
-                            &roster, &mut slots, &status
-                        )?,
+                        Ok(_) if is_withdraw => withdrawn = true,
+                        Ok(snapshot) => {
+                            withdrawn = false;
+                            lease = apply_snapshot(
+                                &allowed, snapshot, &session, &config.channel_id, started,
+                                &roster, &mut slots, &status
+                            )?;
+                        }
                         Err(error) if transient(&error) => {
                             log::warn!("voice signaling unavailable, suspending media");
                             suspend(&roster, &mut slots, &status);

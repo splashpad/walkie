@@ -350,3 +350,73 @@ async fn occupied_python_port_never_receives_a_readiness_probe() {
         _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("gateway failed to exit"),
     }
 }
+
+#[tokio::test]
+async fn shutdown_during_relay_authentication_completes_and_denies_client() {
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = public.local_addr().unwrap();
+    let relay_url: RelayUrl = format!("http://{addr}/iroh/").parse().unwrap();
+    let upstream = format!("http://{}", api.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let urls = iroh_relay::server::RelayUrls::new([relay_url.clone()]).unwrap();
+    let edge = EdgeServer::new(public, upstream, "secret", Some(urls)).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(edge.serve_until(stop.clone().cancelled_owned()));
+
+    let key = SecretKey::generate();
+    let grant = serde_json::json!({
+        "url": relay_url.to_string(),
+        "auth_token": "valid-token",
+    });
+    let connect_task = tokio::spawn(async move { connect(key, &grant).await });
+
+    timeout(Duration::from_secs(6), async {
+        // Upstream receives `/internal/relay-auth` while handshake is in flight.
+        let stream = loop {
+            let (mut stream, _) = api.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(headers).unwrap();
+            if head.starts_with("POST /internal/relay-auth HTTP/1.1") {
+                break stream;
+            }
+        };
+        // Trigger shutdown BEFORE upstream answers.
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        assert_denied(connect_task.await.unwrap());
+        drop(stream);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upstream_port_zero_is_rejected() {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_walkie-relay"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("WALKIE_HOST", "127.0.0.1")
+        .env("WALKIE_PORT", "0")
+        .env("WALKIE_UPSTREAM_PORT", "0")
+        .env("WALKIE_SPAWN_PYTHON", "1")
+        .env(
+            "WALKIE_PYTHON_SCRIPT",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../server/walkie_server.py"),
+        )
+        .env("WALKIE_DB", ":memory:")
+        .env("WALKIE_ADMIN_TOKEN", ADMIN)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("WALKIE_UPSTREAM_PORT must be nonzero"),
+        "{stderr}"
+    );
+}

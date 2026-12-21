@@ -216,6 +216,19 @@ class P2PSignalingTests(unittest.TestCase):
         self.assertEqual(self.call('poll', dict(poll, relay_url='https://unlisted.example/'))[0], 400)
         self.assertEqual(self.call('poll', dict(poll, relay_url=None, addresses=['[::1]:4444']))[0], 200)
         self.assertIsNone(self.call('poll', dict(session_id=legacy['session_id']), kid)[1]['peers'][0]['relay_url'])
+        # Explicit route withdrawal clears stale candidates without extending the lease.
+        self.assertEqual(self.call('poll', dict(poll, withdraw='yes'))[0], 400)
+        self.assertEqual(self.call('poll', dict(poll, withdraw=True, relay_url=own))[0], 400)
+        before = self.store.p2p_sessions[joined['session_id']]['expires_at']
+        self.now.return_value += 10
+        status, withdrawn = self.call('poll', dict(poll, withdraw=True))
+        self.assertEqual((status, withdrawn['expires_at'], withdrawn['peers']), (200, before, []))
+        self.assertEqual(self.call('poll', dict(session_id=modern['session_id']))[1]['peers'], [])
+        self.assertEqual(self.call('poll', poll)[0], 400)
+        status, recovered = self.call('poll', dict(poll, relay_url=own, addresses=[]))
+        self.assertEqual(status, 200)
+        self.assertGreater(recovered['expires_at'], before)
+        self.assertEqual(len(self.call('poll', dict(session_id=modern['session_id']))[1]['peers']), 1)
 
     def test_grant_renewal_revocation_and_capacity(self):
         self.store.relays = [dict(url='/iroh/', quic_port=None, use_auth=True)]

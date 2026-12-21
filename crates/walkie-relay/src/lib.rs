@@ -40,6 +40,7 @@ use url::Url;
 const DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_CONNECTIONS: usize = 512;
 const RELAY_CONNECTIONS: usize = 512;
+const HANDSHAKES: usize = 128;
 const PER_ENDPOINT: usize = 2;
 const LIMIT: usize = 16384;
 const SECRET: &str = "x-walkie-internal-secret";
@@ -151,6 +152,7 @@ struct Active {
 struct Auth {
     upstream: Upstream,
     admissions: Semaphore,
+    shutdown: CancellationToken,
     connected: Mutex<HashMap<(EndpointId, ConnectionId), String>>,
 }
 impl fmt::Debug for Auth {
@@ -174,18 +176,20 @@ impl AccessControl for Auth {
         };
         let id = req.endpoint_id();
         let data = serde_json::json!({"endpoint_id":id.to_string(),"token":token});
+        let admitted = tokio::select! {
+            _ = self.shutdown.cancelled() => return deny,
+            result = self.upstream.internal("/internal/relay-auth", Some(data)) => result,
+        };
         let Ok(Admission {
             allow: true,
             generation: Some(generation),
-        }) = self
-            .upstream
-            .internal("/internal/relay-auth", Some(data))
-            .await
+        }) = admitted
         else {
             return deny;
         };
         let mut connected = self.connected.lock().unwrap();
-        if self.admissions.is_closed()
+        if self.shutdown.is_cancelled()
+            || self.admissions.is_closed()
             || connected.len() >= RELAY_CONNECTIONS
             || connected
                 .keys()
@@ -208,6 +212,7 @@ struct Edge {
     relay: RelayService,
     requests: Semaphore,
     handshakes: Arc<Semaphore>,
+    drain: CancellationToken,
 }
 impl Edge {
     async fn sweep(&self) {
@@ -245,6 +250,9 @@ impl Edge {
             (&Method::GET, "/iroh/ping") => empty(Status::OK),
             (&Method::GET, "/iroh/generate_204" | "/generate_204") => empty(Status::NO_CONTENT),
             (&Method::GET, "/iroh/relay") => {
+                if self.drain.is_cancelled() {
+                    return empty(Status::SERVICE_UNAVAILABLE);
+                }
                 if req.uri().query().is_some_and(|q| !q.is_empty())
                     || bearer(req.headers()).is_none()
                 {
@@ -259,7 +267,7 @@ impl Edge {
                         .insert(UPGRADE, HeaderValue::from_static("websocket"));
                 }
                 *req.uri_mut() = Uri::from_static("/relay");
-                // Request parts live through iroh's handshake, beyond HTTP upgrade.
+                // Request parts live through iroh's handshake until client registration completes.
                 let Ok(permit) = self.handshakes.clone().try_acquire_owned() else {
                     return empty(Status::SERVICE_UNAVAILABLE);
                 };
@@ -267,7 +275,7 @@ impl Edge {
                 RelayServiceWithNotify::with_timeout(
                     self.relay.clone(),
                     Arc::new(Notify::new()),
-                    Duration::from_secs(30),
+                    DEADLINE,
                 )
                 .call(req)
                 .await
@@ -335,12 +343,14 @@ impl EdgeServer {
             upstream.scheme() == "http" && addr.ip().is_loopback() && !secret.is_empty(),
             "loopback HTTP and secret required"
         );
+        let drain = CancellationToken::new();
         let auth = Arc::new(Auth {
             upstream: Upstream {
                 addr,
                 secret: secret.parse()?,
             },
             admissions: Semaphore::new(8),
+            shutdown: drain.clone(),
             connected: Mutex::default(),
         });
         let mut limit = ClientRateLimit::new(262_144.try_into()?);
@@ -359,7 +369,8 @@ impl EdgeServer {
                 auth,
                 relay: builder.build()?,
                 requests: Semaphore::new(128),
-                handshakes: Arc::new(Semaphore::new(128)),
+                handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
+                drain,
             }),
         })
     }
@@ -373,7 +384,7 @@ impl EdgeServer {
     pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let Self { listener, edge } = self;
         let mut tasks = JoinSet::new();
-        let drain = CancellationToken::new();
+        let drain = edge.drain.clone();
         let sweeper = async {
             let mut ticks = tokio::time::interval(Duration::from_secs(2));
             loop {
@@ -428,6 +439,13 @@ impl EdgeServer {
         {
             tasks.shutdown().await;
         }
+        // Wait for upgraded handshakes to finish denial or client registration
+        // before shutting down the relay client registry.
+        let _ = timeout(
+            Duration::from_secs(2),
+            edge.handshakes.acquire_many(HANDSHAKES as u32),
+        )
+        .await;
         edge.relay.clients().shutdown().await;
         result
     }

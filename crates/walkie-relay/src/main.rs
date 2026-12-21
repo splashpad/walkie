@@ -49,10 +49,18 @@ fn public_urls(
         };
         for entry in entries {
             let url = relay_url(&entry.url)?;
-            if entry.use_auth.unwrap_or(own.as_ref() == Some(&url)) {
+            if entry
+                .use_auth
+                .unwrap_or(urls.contains(&url) || own.as_ref() == Some(&url))
+            {
                 ensure!(
                     urls.contains(&url),
                     "authenticated relay URL must be in WALKIE_RELAY_PUBLIC_URLS or its default V3 allowlist"
+                );
+            } else {
+                ensure!(
+                    !urls.contains(&url),
+                    "embedded relay URL requires use_auth=true"
                 );
             }
         }
@@ -79,6 +87,7 @@ async fn main() -> Result<()> {
     let upstream_port = setting("WALKIE_UPSTREAM_PORT")
         .unwrap_or_else(|| "8788".into())
         .parse::<u16>()?;
+    ensure!(upstream_port != 0, "WALKIE_UPSTREAM_PORT must be nonzero");
     let upstream = format!("http://{upstream_host}:{upstream_port}").parse()?;
     let spawn = setting("WALKIE_SPAWN_PYTHON").as_deref() == Some("1");
     let secret = match setting("WALKIE_INTERNAL_SECRET") {
@@ -163,5 +172,11 @@ mod tests {
         assert!(public_urls(origin, aliases, Some(explicit)).is_ok());
         assert!(public_urls(origin, None, Some(explicit)).is_err());
         assert!(public_urls(origin, aliases, Some("https://family.example/iroh/")).is_err());
+        let unauth_embedded = r#"[{"url":"https://family.example/iroh/","use_auth":false}]"#;
+        assert!(public_urls(origin, None, Some(unauth_embedded)).is_err());
+        let unauth_alias = r#"[{"url":"https://z.example/iroh/","use_auth":false}]"#;
+        assert!(public_urls(origin, aliases, Some(unauth_alias)).is_err());
+        let unauth_external = r#"[{"url":"https://other.example/","use_auth":false}]"#;
+        assert!(public_urls(origin, aliases, Some(unauth_external)).is_ok());
     }
 }

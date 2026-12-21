@@ -168,13 +168,16 @@ class Store:
         self.p2p_evict(now)
         names = {r['id']: r['name'] for r in self.db.execute('SELECT id,name FROM members WHERE revoked=0')}
         peers = []
-        for peer in self.p2p_sessions.values():
-            if ((not peer['addresses'] and 'iroh-relay-v1' not in session['capabilities'])
-                    or (not session['addresses'] and 'iroh-relay-v1' not in peer['capabilities'])):
-                continue
-            if peer['room_id'] == session['room_id'] and peer['session_id'] != session['session_id']:
-                peers.append({**{key: peer[key] for key in ('session_id', 'identity', 'member_id', 'endpoint_id', 'expires_at')},
-                              'name': names[peer['member_id']], 'relay_url': peer['relay_url'], 'addresses': list(peer['addresses'])})
+        if session['addresses'] or session['relay_url'] is not None:
+            for peer in self.p2p_sessions.values():
+                if not peer['addresses'] and peer['relay_url'] is None:
+                    continue
+                if ((not peer['addresses'] and 'iroh-relay-v1' not in session['capabilities'])
+                        or (not session['addresses'] and 'iroh-relay-v1' not in peer['capabilities'])):
+                    continue
+                if peer['room_id'] == session['room_id'] and peer['session_id'] != session['session_id']:
+                    peers.append({**{key: peer[key] for key in ('session_id', 'identity', 'member_id', 'endpoint_id', 'expires_at')},
+                                  'name': names[peer['member_id']], 'relay_url': peer['relay_url'], 'addresses': list(peer['addresses'])})
         return {**{key: session[key] for key in ('session_id', 'identity', 'room_id', 'expires_at')},
                 'transport': 'p2p-direct', 'lease_seconds': 30, 'peers': peers}
 
@@ -240,6 +243,14 @@ class Store:
             raise ApiError(410, 'Voice channel was archived')
         if session_id not in self.p2p_sessions:
             raise ApiError(404, 'P2P session not found or expired')
+        withdraw = data.get('withdraw', False)
+        if type(withdraw) is not bool:
+            raise ApiError(400, 'Invalid withdraw flag')
+        if withdraw:
+            if data.get('addresses') not in (None, []) or data.get('relay_url') is not None:
+                raise ApiError(400, 'Route withdrawal cannot advertise candidates')
+            session.update(relay_url=None, addresses=[])
+            return self.p2p_snapshot(session, now)
         session.update(**self.candidates(data, session['capabilities'], session), expires_at=now + 30)
         return self.p2p_snapshot(session, now)
 

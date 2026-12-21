@@ -98,10 +98,13 @@ class ServerTests(unittest.TestCase):
             for invalid in ['https://a.example?x=1', 'https://u@a.example', 'https://a.example#x',
                             'http://example.org', 'https://'+'a'*249, 'https://a,'*5,
                             '[{"url":"https://other.example","use_auth":true}]',
+                            '[{"url":"https://family.example/iroh/","use_auth":false}]',
                             '[{"url":"https://other.example","quic_port":0}]']:
                 os.environ['WALKIE_RELAY_URLS'] = invalid
                 with self.assertRaises(ValueError, msg=invalid):
                     configured_relays()
+            os.environ['WALKIE_RELAY_URLS'] = '[{"url":"https://other.example","use_auth":false}]'
+            self.assertEqual(configured_relays(), [dict(url='https://other.example/', use_auth=False, quic_port=None)])
 
     def test_public_relay_override_controls_v3_discovery(self):
         from unittest.mock import patch
@@ -113,6 +116,9 @@ class ServerTests(unittest.TestCase):
                 os.environ['WALKIE_RELAY_URLS'] = raw
                 with self.assertRaisesRegex(ValueError, 'WALKIE_RELAY_PUBLIC_URLS'):
                     configured_relays()
+            os.environ['WALKIE_RELAY_URLS'] = '[{"url":"https://z.example/iroh/","use_auth":false}]'
+            with self.assertRaisesRegex(ValueError, 'use_auth=true'):
+                configured_relays()
 
     def test_auth_and_single_use_invite(self):
         self.assertEqual(self.request('/health')[0], 200)
