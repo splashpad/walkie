@@ -448,6 +448,7 @@ export component AppWindow inherits Window {
     in-out property <[MemberRow]> members;
     in-out property <[ChatMessage]> messages;
     in-out property <[VoiceParticipant]> participants;
+    in-out property <bool> logout-failed: false;
     in-out property <bool> joining-voice: false;
     in-out property <bool> in-voice: false;
     in-out property <bool> mic-on: false;
@@ -921,6 +922,14 @@ export component AppWindow inherits Window {
                                 font-size: 13px;
                             }
                         }
+                    }
+
+                    if root.logout-failed: DangerPill {
+                        height: 48px;
+                        radius: 12px;
+                        text-size: 15px;
+                        label: "Retry sign out";
+                        clicked => { root.sign-out(); }
                     }
 
                     Rectangle { vertical-stretch: 1; min-height: 12px; }
