@@ -277,7 +277,22 @@ fn load_account_pending(session: &Session, path: &PathBuf) -> Option<Pending> {
     if expected.is_empty() {
         return None;
     }
-    load::<Option<Pending>>(path).filter(|pending| pending.owner == expected)
+    let Some(pending) = load::<Option<Pending>>(path) else {
+        return None;
+    };
+    if pending.owner == expected {
+        return Some(pending);
+    }
+    if pending.owner.is_empty() {
+        // Preserve legacy 1.3.1 unowned drafts without attributing them to the
+        // current account or letting the next send overwrite their idempotency key.
+        let _guard = FILE_IO.lock().unwrap();
+        let quarantine = path.with_extension("legacy.json");
+        if !quarantine.exists() {
+            let _ = std::fs::rename(path, quarantine);
+        }
+    }
+    None
 }
 
 enum Command {
@@ -1183,9 +1198,21 @@ fn worker(
                 admin_state = admin::AdminState::default();
                 admin_message_channel.clear();
                 pending = None;
-                // Keep sign-out retry reachable on both connected and disconnected UIs;
-                // never claim success when disk erasure failed.
+                // Clear local session/admin state immediately while keeping sign-out
+                // retry reachable on both connected and disconnected UIs.
                 update(&ui, |w| {
+                    w.set_busy(false);
+                    w.set_has_pending(false);
+                    w.set_draft("".into());
+                    w.set_parent_token("".into());
+                    w.set_invite("".into());
+                    w.set_is_parent(false);
+                    clear_admin_ui(&w);
+                    w.set_members(ModelRc::default());
+                    w.set_members_label("".into());
+                    w.set_messages(ModelRc::default());
+                    w.set_in_voice(false);
+                    w.set_mic_on(false);
                     w.set_logout_failed(true);
                     w.set_status("Couldn't clear this device. Try sign out again.".into());
                 });
@@ -1227,6 +1254,33 @@ fn worker(
             }
             Ok(Command::Join(op, ..) | Command::ParentSignIn(op, ..)) if !enrollment_valid(op) => {
                 continue
+            }
+            Ok(Command::JoinVoice { join_gen, .. })
+                if session_stale || session.token.is_empty() =>
+            {
+                ui.lifetime.finish_join(join_gen);
+                voice.sync(&ui);
+                continue;
+            }
+            Ok(
+                Command::Send(..)
+                | Command::RestorePending
+                | Command::DiscardPending
+                | Command::LoadAdminState
+                | Command::Invite
+                | Command::RevokeInvite(..)
+                | Command::CreateChannel(..)
+                | Command::UpdateChannel(..)
+                | Command::SetChannelArchived(..)
+                | Command::Revoke(..)
+                | Command::DeleteMessage(..)
+                | Command::FilterAdminMessages(..),
+            ) if session_stale || session.token.is_empty() => {
+                update(&ui, |w| {
+                    w.set_busy(false);
+                    w.set_admin_busy(false);
+                });
+                continue;
             }
             Ok(Command::Join(epoch, server, name, invite)) => {
                 update(&ui, |w| w.set_busy(true));
@@ -1463,20 +1517,37 @@ fn worker(
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(e) => {
-                        let (epoch, logout_status) = credential_snapshot();
-                        seen_credential_epoch = epoch;
-                        seen_logout_status = logout_status;
+                        // Record Failed at `op` (never snapshot a concurrent Committed from the
+                        // dedicated logout thread as already handled) and revoke local session/admin state.
+                        seen_credential_epoch = op;
+                        seen_logout_status = LogoutStatus::Failed;
+                        session = Session::default();
+                        state = State::default();
+                        admin_state = admin::AdminState::default();
+                        admin_message_channel.clear();
+                        pending = None;
                         let msg = format!("Couldn't clear this device: {e}. Try sign out again.");
                         update(&ui, move |w| {
+                            w.set_busy(false);
+                            w.set_has_pending(false);
+                            w.set_draft("".into());
+                            w.set_parent_token("".into());
+                            w.set_invite("".into());
+                            w.set_is_parent(false);
+                            clear_admin_ui(&w);
+                            w.set_members(ModelRc::default());
+                            w.set_members_label("".into());
+                            w.set_messages(ModelRc::default());
+                            w.set_in_voice(false);
+                            w.set_mic_on(false);
                             w.set_logout_failed(true);
                             w.set_status(msg.into());
                         });
                         continue;
                     }
                 }
-                let (epoch, logout_status) = credential_snapshot();
-                seen_credential_epoch = epoch;
-                seen_logout_status = logout_status;
+                seen_credential_epoch = op;
+                seen_logout_status = LogoutStatus::Committed;
                 session = Session::default();
                 state = State::default();
                 admin_state = admin::AdminState::default();
@@ -2306,6 +2377,24 @@ mod tests {
         };
         assert!(load_account_state(&account_b, &cache).messages.is_empty());
         assert!(load_account_pending(&account_b, &pending_file).is_none());
+
+        // Legacy 1.3.1 unowned outgoing.json is quarantined instead of being attributed
+        // to the current account or overwritten on the next send.
+        let legacy_path = dir.join("legacy-outgoing.json");
+        let legacy_pending = Some(Pending {
+            id: "legacy-id".into(),
+            channel: "general".into(),
+            body: "Unsent 1.3.1 draft".into(),
+            owner: String::new(),
+        });
+        write_state(None, &legacy_path, &legacy_pending).unwrap();
+        assert!(load_account_pending(&account_b, &legacy_path).is_none());
+        let quarantined = legacy_path.with_extension("legacy.json");
+        assert!(quarantined.exists());
+        assert_eq!(
+            load::<Option<Pending>>(&quarantined).unwrap().id,
+            "legacy-id"
+        );
 
         // Retrying logout against the writable path transitions to Committed and clears files.
         assert!(commit_logout_durable(logout, &file, &cache, &pending_file).unwrap());
