@@ -32,11 +32,15 @@ after verifying the exact distributable and its upgrade path.
 
 ## Documented limitations
 
-Version 1.3.1 (code 12) keeps foreground-only voice and four sessions per room.
+Version 1.3.2 (code 13) keeps joined rooms active in the background through
+a microphone foreground service. The four-session room limit is unchanged.
+Run the [background voice checks](testing.md#background-voice-on-physical-devices)
+on the exact APK, including lockscreen privacy, task removal and recovery.
 Verify direct IPv4/IPv6 paths and forced fallback via the authenticated
 `/iroh/` WebSocket. Audio remains end-to-end encrypted between QUIC peers.
 The server assigns identities and the relay sees traffic metadata. Verify
 1.3.0 coexistence, Wi-Fi to cellular handoff, revocation, lease expiry and
 reconnect during a sustained call. Confirm the existing data volume is writable
-by UID 1000 before upgrading. Physical microphone, playback and battery tests
-remain pending. See [voice acceptance](voice.md).
+by UID 1000 before upgrading. Physical microphone, playback, background
+persistence, notification, routing and battery tests remain pending.
+See [voice acceptance](voice.md).

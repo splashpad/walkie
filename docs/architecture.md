@@ -5,12 +5,31 @@ Walkie is an independent implementation inspired by [Flectar Mail](https://githu
 ## Layers
 
 - `crates/walkie-client`: Slint UI + background API worker. Android `NativeActivity` loads a Rust cdylib. Session and bounded chat cache are stored in app-private files; backup is disabled. Network calls do not run on the UI thread. Outgoing requests use idempotency keys, not optimistic pretend-success.
-- `android/.../WalkieActivity.java`: native microphone/speaker, runtime permission, bounded per-peer PCM mixer, OS echo canceller where available. No WebView. Voice stops when the app is backgrounded.
-- `crates/walkie-voice`: actual [MoQ](https://moq.dev/) publish/subscribe over peer-authenticated QUIC on IPv4 and IPv6. Short-lived peer membership; 16kHz mono PCM, 20ms groups. Uncompressed PCM is deliberately simple for the first interoperability milestone; Opus and background calling are follow-ups.
+- `WalkieActivity` hosts the native UI and permission prompts. The process-wide `WalkieVoiceEngine` owns audio devices, bounded per-peer mixing, echo cancellation, routing and network callbacks. `WalkieVoiceService` runs the microphone foreground service and owns the notification.
+- `crates/walkie-voice`: actual [MoQ](https://moq.dev/) publish/subscribe over peer-authenticated QUIC on IPv4 and IPv6. Short-lived peer membership; 16kHz mono PCM, 20ms groups. Uncompressed PCM is deliberately simple for the first interoperability milestone; Opus is a follow-up.
 - `crates/walkie-relay` runs the HTTP/1 gateway and embedded iroh relay. It supervises Python in Docker and checks endpoint-bound credentials over loopback. Only this crate and host-side tests enable the iroh server feature.
 - `server/`: independent self-hosted Python/SQLite service. Server-authoritative membership and persistent chat, single-use invitations, parent moderation, expiring peer discovery. The client caches only the latest 100 messages returned by the server. The database retains older history; pagination is not implemented.
 
 ## Behavior and limitations
+
+### Android voice lifecycle
+
+A visible Activity can initiate a join. The Rust worker waits up to five seconds
+for service promotion before opening audio. Cancellation invalidates the session
+immediately. A late service start still promotes and then stops itself. Device
+setup and cleanup run serially off the main thread. The engine holds a partial
+wake lock and attempts a Wi-Fi lock while joined.
+
+Each Activity lifetime owns its worker, JNI host and command sender. Each join
+has a new process-wide session ID. PCM, notification actions, transport events
+and teardown must match the session. A disconnect stops native audio directly
+even if the API worker is waiting on HTTP. Destruction invalidates worker writes
+and UI callbacks, shuts down voice and clears that lifetime's host.
+
+Pause preserves the room, mic setting and network callback. Resume synchronizes
+the UI from worker state. The network callback stays registered while the app
+is visible or a session exists. Removing the task or destroying the Activity
+ends voice. The service is non-sticky and never rejoins after process death.
 
 ### Server-managed channels and browser administration
 
@@ -36,7 +55,7 @@ browser cookies do not authenticate native endpoints.
 The server stores chat in plaintext and binds member identities to ephemeral
 endpoint keys. Voice is end-to-end encrypted between those authenticated peers.
 There is no independent verification of the server's identity assignments.
-Walkie has no background calling, push notifications, camera or DMs.
+Walkie has no incoming call alerts, chat push notifications, camera or DMs.
 
 Direct IPv4/IPv6 paths can switch to the authenticated relay at `/iroh/`.
 The HTTPS proxy or tunnel can see connection metadata and the relay sees endpoint

@@ -4,7 +4,7 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -16,6 +16,100 @@ mod participants;
 type RoomState = Arc<Mutex<participants::Participants>>;
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+use android as platform;
+
+#[cfg(not(target_os = "android"))]
+mod platform {
+    use super::*;
+    pub fn start_audio(_: u64, _: u64, _: &str) -> AudioStartStatus {
+        AudioStartStatus::from_code(4)
+    }
+    pub fn stop_audio(_: u64, _: u64) {}
+    pub fn cancel_voice(_: u64) {}
+    pub fn shutdown_voice(_: u64) {}
+    pub fn install_voice(
+        _: u64,
+        _: u64,
+        _: String,
+        _: Option<walkie_voice::VoiceHandle>,
+        _: Arc<AtomicBool>,
+    ) -> bool {
+        false
+    }
+    pub fn play_pcm(_: u64, _: String, _: Vec<i16>) {}
+    pub fn update_voice_room_name(_: u64, _: u64, _: &str) {}
+    pub fn set_mic_muted(_: Option<u64>, _: bool) -> Option<(u64, bool)> {
+        None
+    }
+    pub fn copy_to_clipboard(_: u64, text: &str) -> bool {
+        !text.is_empty()
+    }
+}
+
+static NEXT_LIFETIME_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_VOICE_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static FOREGROUND: AtomicBool = AtomicBool::new(!cfg!(target_os = "android"));
+
+fn next_voice_session_id() -> u64 {
+    NEXT_VOICE_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+fn is_foreground() -> bool {
+    FOREGROUND.load(Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+struct Lifetime {
+    id: u64,
+    shutdown_flag: Arc<AtomicBool>,
+}
+impl Lifetime {
+    fn new() -> Self {
+        Self {
+            id: NEXT_LIFETIME_ID.fetch_add(1, Ordering::Relaxed),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AudioStartStatus {
+    Ok,
+    PermissionRequested,
+    NotForeground,
+    FgsDenied,
+    AudioFailed,
+    Cancelled,
+}
+impl AudioStartStatus {
+    fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Ok,
+            1 => Self::PermissionRequested,
+            2 => Self::NotForeground,
+            3 => Self::FgsDenied,
+            5 => Self::Cancelled,
+            _ => Self::AudioFailed,
+        }
+    }
+    fn error(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Ok => return None,
+            Self::PermissionRequested => "Allow microphone access, then tap Join voice again.",
+            Self::NotForeground => "Open Walkie and tap Join voice again.",
+            Self::FgsDenied => {
+                "Android couldn't start the voice service. Reopen Walkie and try again."
+            }
+            Self::AudioFailed => {
+                "Couldn't start the microphone or speaker. Check your audio devices and try again."
+            }
+            Self::Cancelled => "Voice join cancelled.",
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApiError {
@@ -117,9 +211,27 @@ enum Command {
     RestorePending,
     DiscardPending,
     VoiceEvent(u64, walkie_voice::VoiceStatus),
+    #[cfg(target_os = "android")]
+    LeaveVoice(u64),
+    #[cfg(target_os = "android")]
+    AudioLost(u64),
+    SyncVoiceUi,
+    Shutdown,
 }
-fn update(ui: &slint::Weak<AppWindow>, f: impl FnOnce(AppWindow) + Send + 'static) {
-    let _ = ui.upgrade_in_event_loop(f);
+struct WorkerUi {
+    window: slint::Weak<AppWindow>,
+    lifetime: Lifetime,
+}
+fn update(ui: &WorkerUi, f: impl FnOnce(AppWindow) + Send + 'static) {
+    if ui.lifetime.stopped() {
+        return;
+    }
+    let lifetime = ui.lifetime.clone();
+    let _ = ui.window.upgrade_in_event_loop(move |w| {
+        if !lifetime.stopped() {
+            f(w);
+        }
+    });
 }
 const MESSAGE_GROUP_WINDOW_SECS: u64 = 300;
 
@@ -209,18 +321,18 @@ fn build_chat_messages(messages: &[Message], channel: &str, my_id: &str) -> Vec<
     result
 }
 
-fn status(ui: &slint::Weak<AppWindow>, s: impl Into<String>) {
+fn status(ui: &WorkerUi, s: impl Into<String>) {
     let s = s.into();
     update(ui, move |w| w.set_status(s.into()));
 }
-fn admin_notice(ui: &slint::Weak<AppWindow>, s: impl Into<String>, is_error: bool) {
+fn admin_notice(ui: &WorkerUi, s: impl Into<String>, is_error: bool) {
     let s = s.into();
     update(ui, move |w| {
         w.set_admin_status(s.into());
         w.set_admin_status_error(is_error);
     });
 }
-fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
+fn render(ui: &WorkerUi, state: &State, channel: &mut String) {
     reconcile_channel(&state.channels, channel);
     let selected = state
         .channels
@@ -257,11 +369,7 @@ fn render(ui: &slint::Weak<AppWindow>, state: &State, channel: &mut String) {
         w.set_messages(ModelRc::new(VecModel::from(messages)));
     });
 }
-fn render_admin(
-    ui: &slint::Weak<AppWindow>,
-    admin_state: &admin::AdminState,
-    filter_channel: &mut String,
-) {
+fn render_admin(ui: &WorkerUi, admin_state: &admin::AdminState, filter_channel: &mut String) {
     if !filter_channel.is_empty() && !admin_state.channels.iter().any(|c| c.id == *filter_channel) {
         filter_channel.clear();
     }
@@ -342,8 +450,15 @@ fn valid_server(value: &str) -> Result<String, String> {
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
-fn save(path: &PathBuf, value: &impl Serialize) -> Result<(), String> {
+// Serialize file replacement and the next worker's initial reads. An HTTP
+// response from a stopped lifetime must never overwrite the new credentials.
+static FILE_IO: Mutex<()> = Mutex::new(());
+fn save(lifetime: &Lifetime, path: &PathBuf, value: &impl Serialize) -> Result<(), String> {
     use std::io::Write;
+    let _guard = FILE_IO.lock().unwrap();
+    if lifetime.stopped() {
+        return Err("Walkie closed".into());
+    }
     let temp = path.with_extension("tmp");
     let bytes = serde_json::to_vec(value).map_err(|_| "Could not save device state")?;
     let mut options = std::fs::OpenOptions::new();
@@ -359,9 +474,14 @@ fn save(path: &PathBuf, value: &impl Serialize) -> Result<(), String> {
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| "Could not save device state")?;
+    if lifetime.stopped() {
+        let _ = std::fs::remove_file(temp);
+        return Err("Walkie closed".into());
+    }
     std::fs::rename(temp, path).map_err(|_| "Could not save device state".into())
 }
 fn load<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
+    let _guard = FILE_IO.lock().unwrap();
     std::fs::read(path)
         .ok()
         .and_then(|s| serde_json::from_slice(&s).ok())
@@ -369,11 +489,17 @@ fn load<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
 }
 
 pub fn run(data_dir: PathBuf) {
+    run_with_lifetime(data_dir, Lifetime::new());
+}
+fn run_with_lifetime(data_dir: PathBuf, lifetime: Lifetime) {
+    let lifetime_id = lifetime.id;
     if std::fs::create_dir_all(&data_dir).is_err() {
         return;
     }
     let app = AppWindow::new().expect("Walkie UI");
     let (tx, rx) = mpsc::channel();
+    #[cfg(target_os = "android")]
+    android::register_worker(&lifetime, tx.clone());
     let mic = Arc::new(AtomicBool::new(false));
     let t = tx.clone();
     app.on_join(move |s, n, i| {
@@ -403,13 +529,10 @@ pub fn run(data_dir: PathBuf) {
     });
     let t = tx.clone();
     let ui = app.as_weak();
-    let channel_mic = mic.clone();
     app.on_select_channel(move |channel| {
         if let Some(w) = ui.upgrade() {
             if w.get_channel() != channel {
-                channel_mic.store(false, Ordering::Relaxed);
-                stop_audio();
-                shutdown_voice();
+                platform::cancel_voice(lifetime_id);
                 w.set_in_voice(false);
                 w.set_mic_on(false);
             }
@@ -419,8 +542,7 @@ pub fn run(data_dir: PathBuf) {
     });
     let t = tx.clone();
     app.on_sign_out(move || {
-        stop_audio();
-        shutdown_voice();
+        platform::cancel_voice(lifetime_id);
         let _ = t.send(Command::Logout);
     });
     let t = tx.clone();
@@ -446,7 +568,7 @@ pub fn run(data_dir: PathBuf) {
     });
     let ui = app.as_weak();
     app.on_copy_invite(move |text| {
-        let copied = copy_to_clipboard(text.as_str());
+        let copied = platform::copy_to_clipboard(lifetime_id, text.as_str());
         if let Some(w) = ui.upgrade() {
             w.set_admin_status(
                 if copied {
@@ -505,26 +627,26 @@ pub fn run(data_dir: PathBuf) {
         if let Some(w) = ui.upgrade() {
             let join = !w.get_in_voice();
             if !join {
-                stop_audio();
-                shutdown_voice();
+                platform::cancel_voice(lifetime_id);
                 w.set_in_voice(false);
                 w.set_mic_on(false);
             }
             let _ = t.send(Command::Voice(join));
         }
     });
-    let mute = mic.clone();
+    let room = RoomState::default();
+    let mic_room = room.clone();
     let ui = app.as_weak();
     app.on_toggle_mic(move || {
         if let Some(w) = ui.upgrade() {
             if w.get_in_voice() {
-                let enabled = !mute.load(Ordering::Relaxed);
-                mute.store(enabled, Ordering::Relaxed);
-                w.set_mic_on(enabled);
+                let sid = mic_room.lock().unwrap().generation;
+                if let Some((_, enabled)) = platform::set_mic_muted(Some(sid), w.get_mic_on()) {
+                    w.set_mic_on(enabled);
+                }
             }
         }
     });
-    let room = RoomState::default();
     let timer = slint::Timer::default();
     let tick_room = room.clone();
     let tick_mic = mic.clone();
@@ -534,64 +656,113 @@ pub fn run(data_dir: PathBuf) {
         Duration::from_millis(100),
         move || {
             if let Some(w) = tick_ui.upgrade() {
-                let room = tick_room.lock().unwrap();
-                let mic = tick_mic.load(Ordering::Relaxed);
-                if let Some(handle) = &room.handle {
-                    handle.set_muted(!mic);
+                if !is_foreground() || !w.get_in_voice() {
+                    return;
                 }
-                let rows = if w.get_in_voice() {
-                    room.rows(mic)
-                } else {
-                    vec![]
-                };
+                let rows = tick_room
+                    .lock()
+                    .unwrap()
+                    .rows(tick_mic.load(Ordering::Relaxed));
                 w.set_participants(ModelRc::new(VecModel::from(rows)));
             }
         },
     );
-    let ui = app.as_weak();
-    std::thread::spawn(move || worker(data_dir, ui, rx, tx, mic, room));
-    app.run().expect("Walkie event loop");
-}
-fn shutdown_voice() {
+    let ui = WorkerUi {
+        window: app.as_weak(),
+        lifetime: lifetime.clone(),
+    };
+    let worker_tx = tx.clone();
+    std::thread::spawn(move || worker(data_dir, ui, rx, worker_tx, mic, room));
+    let result = app.run();
+    platform::cancel_voice(lifetime_id);
+    lifetime.shutdown_flag.store(true, Ordering::Relaxed);
+    let _ = tx.send(Command::Shutdown);
     #[cfg(target_os = "android")]
-    android::shutdown_voice();
+    android::clear_host(lifetime_id);
+    result.expect("Walkie event loop");
 }
-fn stop_audio() {
-    #[cfg(target_os = "android")]
-    android::stop_audio();
+
+const MUTED_START: &str = "Microphone starts muted.";
+const ROOM_GONE: &str = "This room is no longer available.";
+
+struct WorkerVoice {
+    voice_session_id: u64,
+    voice_status_text: String,
+    handle: Option<walkie_voice::VoiceHandle>,
+    mic: Arc<AtomicBool>,
+    room: RoomState,
 }
-fn start_audio() -> bool {
-    #[cfg(target_os = "android")]
-    {
-        android::start_audio()
+
+impl WorkerVoice {
+    fn new(mic: Arc<AtomicBool>, room: RoomState) -> Self {
+        Self {
+            voice_session_id: 0,
+            voice_status_text: MUTED_START.into(),
+            handle: None,
+            mic,
+            room,
+        }
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        false
+
+    fn begin(&mut self) -> u64 {
+        let sid = next_voice_session_id();
+        self.voice_session_id = sid;
+        self.room.lock().unwrap().reset(sid);
+        self.mic.store(false, Ordering::Relaxed);
+        sid
+    }
+
+    fn matches(&self, sid: u64) -> bool {
+        sid != 0 && sid == self.voice_session_id
+    }
+
+    fn sync(&self, ui: &WorkerUi) {
+        let sid = self.voice_session_id;
+        let status = self.voice_status_text.clone();
+        let mic = self.mic.clone();
+        let room = self.room.clone();
+        update(ui, move |w| {
+            let joined = sid != 0 && room.lock().unwrap().generation == sid;
+            w.set_in_voice(joined);
+            w.set_mic_on(joined && mic.load(Ordering::Relaxed));
+            w.set_voice_status(status.into());
+            if !joined {
+                w.set_participants(ModelRc::default());
+            }
+        });
+    }
+
+    fn reset(&mut self, message: &str) -> u64 {
+        let sid = std::mem::take(&mut self.voice_session_id);
+        self.room.lock().unwrap().reset(0);
+        self.mic.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
+        }
+        self.voice_status_text = message.into();
+        sid
     }
 }
-fn install_voice(handle: Option<walkie_voice::VoiceHandle>, mic: Arc<AtomicBool>) {
-    #[cfg(target_os = "android")]
-    android::install_voice(handle, mic);
-    #[cfg(not(target_os = "android"))]
-    let _ = (handle, mic);
-}
-fn copy_to_clipboard(text: &str) -> bool {
-    #[cfg(target_os = "android")]
-    {
-        android::copy_to_clipboard(text)
+
+fn teardown_voice(ui: &WorkerUi, voice: &mut WorkerVoice, message: &str) {
+    let sid = voice.reset(message);
+    if sid != 0 {
+        platform::shutdown_voice(sid);
+        if !ui.lifetime.stopped() {
+            platform::stop_audio(ui.lifetime.id, sid);
+        }
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        !text.is_empty()
-    }
+    voice.sync(ui);
 }
-fn play_pcm(peer: String, samples: Vec<i16>) {
-    #[cfg(target_os = "android")]
-    android::play_pcm(peer, samples);
-    #[cfg(not(target_os = "android"))]
-    let _ = (peer, samples);
+
+fn voice_name<'a>(state: &'a State, channel: &str) -> Option<&'a str> {
+    state
+        .channels
+        .iter()
+        .find(|c| c.id == channel && c.kind == "voice")
+        .map(|c| c.name.as_str())
 }
+
 fn clear_admin_ui(w: &AppWindow) {
     w.set_admin_open(false);
     w.set_admin_busy(false);
@@ -619,7 +790,7 @@ fn clear_admin_ui(w: &AppWindow) {
 }
 fn worker(
     dir: PathBuf,
-    ui: slint::Weak<AppWindow>,
+    ui: WorkerUi,
     rx: mpsc::Receiver<Command>,
     tx: mpsc::Sender<Command>,
     mic: Arc<AtomicBool>,
@@ -654,8 +825,8 @@ fn worker(
         });
     }
     let mut last_poll = Instant::now() - Duration::from_secs(10);
-    let mut voice: Option<walkie_voice::VoiceHandle> = None;
-    let mut generation = 0u64;
+    let lifetime_id = ui.lifetime.id;
+    let mut voice = WorkerVoice::new(mic.clone(), room.clone());
     let voice_lifecycle = walkie_voice::p2p_room::RoomLifecycle::default();
     if !session.token.is_empty() {
         let server = session.server.clone();
@@ -666,13 +837,23 @@ fn worker(
         });
         render(&ui, &state, &mut channel);
     }
+    let _ = tx.send(Command::SyncVoiceUi);
     loop {
+        if ui.lifetime.stopped() {
+            teardown_voice(&ui, &mut voice, MUTED_START);
+            break;
+        }
         {
             let mut live = room.lock().unwrap();
             live.members = state.members.clone();
             live.me = state.me.clone();
         }
-        match rx.recv_timeout(Duration::from_millis(150)) {
+        let command = rx.recv_timeout(Duration::from_millis(150));
+        match command {
+            _ if ui.lifetime.stopped() => {
+                teardown_voice(&ui, &mut voice, MUTED_START);
+                break;
+            }
             Ok(Command::Join(server, name, invite)) => {
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
@@ -716,13 +897,13 @@ fn worker(
                         w.set_parent_token("".into());
                     });
                     render(&ui, &state, &mut channel);
-                    save(&session_path, &new_session).map_err(ApiError::client)?;
+                    save(&ui.lifetime, &session_path, &new_session).map_err(ApiError::client)?;
                     let value = api(&client, &new_session, "/api/state", None)?;
                     let new_state: State = serde_json::from_value(value)
                         .map_err(|_| ApiError::client("Unexpected server state"))?;
                     state = new_state;
                     admin_state = admin::AdminState::default();
-                    let _ = save(&cache_path, &state);
+                    let _ = save(&ui.lifetime, &cache_path, &state);
                     update(&ui, |w| {
                         w.set_connected(true);
                         w.set_invite("".into());
@@ -741,13 +922,13 @@ fn worker(
                 update(&ui, |w| w.set_busy(true));
                 let result = (|| -> Result<(), ApiError> {
                     let (new_session, new_state) = admin::sign_in_parent(&client, &server, &token)?;
-                    save(&session_path, &new_session).map_err(ApiError::client)?;
+                    save(&ui.lifetime, &session_path, &new_session).map_err(ApiError::client)?;
                     session = new_session;
                     state = new_state;
                     admin_state =
                         admin::fetch_admin_state(&client, &session, &state.me).unwrap_or_default();
                     admin_message_channel.clear();
-                    let _ = save(&cache_path, &state);
+                    let _ = save(&ui.lifetime, &cache_path, &state);
                     let server_display = session.server.clone();
                     update(&ui, move |w| {
                         w.set_connected(true);
@@ -785,12 +966,13 @@ fn worker(
                             body: body.trim().into(),
                         });
                     }
-                    save(&pending_path, &pending).map_err(ApiError::client)?;
+                    save(&ui.lifetime, &pending_path, &pending).map_err(ApiError::client)?;
                     let p = pending.as_ref().unwrap();
                     let payload = json!({"channel_id":p.channel,"body":p.body,"client_id":p.id});
                     api(&client, &session, "/api/messages", Some(payload.clone()))
                         .or_else(|_| api(&client, &session, "/api/messages", Some(payload)))?;
-                    save(&pending_path, &Option::<Pending>::None).map_err(ApiError::client)?;
+                    save(&ui.lifetime, &pending_path, &Option::<Pending>::None)
+                        .map_err(ApiError::client)?;
                     pending = None;
                     Ok::<(), ApiError>(())
                 })();
@@ -817,6 +999,9 @@ fn worker(
             }
             Ok(Command::RestorePending) => {
                 if let Some(p) = pending.as_ref() {
+                    if channel != p.channel {
+                        teardown_voice(&ui, &mut voice, MUTED_START);
+                    }
                     channel = p.channel.clone();
                     let ch = channel.clone();
                     let body = p.body.clone();
@@ -827,49 +1012,33 @@ fn worker(
                     render(&ui, &state, &mut channel);
                 }
             }
-            Ok(Command::DiscardPending) => match save(&pending_path, &Option::<Pending>::None) {
-                Ok(()) => {
-                    pending = None;
-                    update(&ui, |w| {
-                        w.set_has_pending(false);
-                        w.set_draft("".into());
-                        w.set_status(
-                            "Retry cleared. Any message already delivered stays in history.".into(),
-                        );
-                    });
+            Ok(Command::DiscardPending) => {
+                match save(&ui.lifetime, &pending_path, &Option::<Pending>::None) {
+                    Ok(()) => {
+                        pending = None;
+                        update(&ui, |w| {
+                            w.set_has_pending(false);
+                            w.set_draft("".into());
+                            w.set_status(
+                                "Retry cleared. Any message already delivered stays in history."
+                                    .into(),
+                            );
+                        });
+                    }
+                    Err(e) => status(&ui, e),
                 }
-                Err(e) => status(&ui, e),
-            },
+            }
             Ok(Command::Channel(ch)) => {
                 if ch != channel {
-                    generation += 1;
-                    room.lock().unwrap().reset(generation);
-                    if let Some(handle) = voice.take() {
-                        handle.shutdown();
-                    }
-                    mic.store(false, Ordering::Relaxed);
-                    stop_audio();
-                    install_voice(None, mic.clone());
-                    update(&ui, |w| {
-                        w.set_in_voice(false);
-                        w.set_mic_on(false);
-                        w.set_voice_status("Microphone starts muted.".into());
-                    });
+                    teardown_voice(&ui, &mut voice, MUTED_START);
                 }
                 channel = ch;
                 render(&ui, &state, &mut channel);
             }
             Ok(Command::Logout) => {
-                generation += 1;
-                room.lock().unwrap().reset(generation);
-                if let Some(v) = voice.take() {
-                    v.shutdown();
-                }
-                mic.store(false, Ordering::Relaxed);
-                stop_audio();
-                install_voice(None, mic.clone());
+                teardown_voice(&ui, &mut voice, MUTED_START);
                 // Atomically erase credentials before reporting a successful sign-out.
-                if let Err(e) = save(&session_path, &Session::default()) {
+                if let Err(e) = save(&ui.lifetime, &session_path, &Session::default()) {
                     status(
                         &ui,
                         format!("Couldn't clear this device: {e}. Try sign out again."),
@@ -881,8 +1050,8 @@ fn worker(
                 admin_state = admin::AdminState::default();
                 admin_message_channel.clear();
                 pending = None;
-                let _ = save(&cache_path, &state);
-                let _ = save(&pending_path, &pending);
+                let _ = save(&ui.lifetime, &cache_path, &state);
+                let _ = save(&ui.lifetime, &pending_path, &pending);
                 update(&ui, |w| {
                     w.set_busy(false);
                     w.set_has_pending(false);
@@ -918,9 +1087,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -957,9 +1123,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -997,9 +1160,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1032,9 +1192,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1083,9 +1240,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1106,6 +1260,9 @@ fn worker(
                     Some(archived),
                 ) {
                     Ok(()) => {
+                        if archived && id == channel && voice.handle.is_some() {
+                            teardown_voice(&ui, &mut voice, ROOM_GONE);
+                        }
                         let target = id.clone();
                         update(&ui, move |w| {
                             if w.get_editing_channel_id().as_str() == target {
@@ -1139,9 +1296,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1177,9 +1331,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1202,7 +1353,7 @@ fn worker(
                     Ok(deleted_id) => {
                         state.messages.retain(|m| m.id != deleted_id);
                         admin_state.messages.retain(|m| m.id != deleted_id);
-                        let _ = save(&cache_path, &state);
+                        let _ = save(&ui.lifetime, &cache_path, &state);
                         render(&ui, &state, &mut channel);
                         if let Ok(next_admin) =
                             admin::fetch_admin_state(&client, &session, &state.me)
@@ -1224,9 +1375,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1239,95 +1387,106 @@ fn worker(
                 admin_message_channel = channel_id;
                 render_admin(&ui, &admin_state, &mut admin_message_channel);
             }
-            Ok(Command::Voice(join)) => {
-                if join && voice.is_some() {
+            Ok(Command::Voice(false)) => teardown_voice(&ui, &mut voice, "Voice disconnected."),
+            #[cfg(target_os = "android")]
+            Ok(Command::LeaveVoice(sid)) => {
+                if voice.matches(sid) {
+                    teardown_voice(&ui, &mut voice, "Voice disconnected.");
+                }
+            }
+            #[cfg(target_os = "android")]
+            Ok(Command::AudioLost(sid)) => {
+                if voice.matches(sid) {
+                    teardown_voice(
+                        &ui,
+                        &mut voice,
+                        "Audio interrupted. Tap Join voice to reconnect.",
+                    );
+                }
+            }
+            Ok(Command::SyncVoiceUi) => voice.sync(&ui),
+            Ok(Command::Voice(true)) => {
+                if voice.handle.is_some() {
                     continue;
                 }
-                generation += 1;
-                room.lock().unwrap().reset(generation);
-                if let Some(handle) = voice.take() {
-                    handle.shutdown();
-                    stop_audio();
-                    install_voice(None, mic.clone());
-                    mic.store(false, Ordering::Relaxed);
-                    update(&ui, |w| {
-                        w.set_in_voice(false);
-                        w.set_mic_on(false);
-                        w.set_voice_status("Voice disconnected.".into());
-                    });
-                }
-                if !join {
-                    continue;
-                }
-                if !state
-                    .channels
-                    .iter()
-                    .any(|c| c.id == channel && c.kind == "voice")
-                {
+                let Some(name) = voice_name(&state, &channel) else {
                     status(&ui, "Choose an available voice room first.");
                     continue;
+                };
+                let sid = voice.begin();
+                if let Some(error) = platform::start_audio(lifetime_id, sid, name).error() {
+                    teardown_voice(&ui, &mut voice, error);
+                    continue;
                 }
-                {
-                    if !start_audio() {
-                        update(&ui, |w| {
-                            w.set_voice_status(
-                                "Allow microphone access, then tap Join voice again.".into(),
-                            )
-                        });
-                        continue;
-                    }
-                    mic.store(false, Ordering::Relaxed);
-                    let config = walkie_voice::p2p_room::RoomConfig {
-                        lifecycle: voice_lifecycle.clone(),
-                        server: session.server.clone(),
-                        token: session.token.clone(),
-                        channel_id: channel.clone(),
-                    };
-                    use walkie_voice::p2p_room::spawn as spawn_voice;
-                    let sender = tx.clone();
-                    let current = generation;
-                    let pcm_room = room.clone();
-                    let event_room = room.clone();
-                    match spawn_voice(
-                        config,
-                        move |peer, samples| {
-                            pcm_room.lock().unwrap().audio(current, &peer, &samples);
-                            play_pcm(peer, samples);
-                        },
-                        move |event| {
-                            event_room.lock().unwrap().event(current, &event);
-                            if !matches!(event, walkie_voice::VoiceStatus::PeerMuted(_, _)) {
-                                let _ = sender.send(Command::VoiceEvent(current, event));
-                            }
-                        },
-                    ) {
-                        Ok(handle) => {
-                            room.lock().unwrap().handle = Some(handle.clone());
-                            install_voice(Some(handle.clone()), mic.clone());
-                            voice = Some(handle);
-                            update(&ui, |w| {
-                                w.set_in_voice(true);
-                                w.set_mic_on(false);
-                                w.set_voice_status("Connecting…".into());
-                            });
+                if ui.lifetime.stopped() {
+                    continue;
+                }
+                let config = walkie_voice::p2p_room::RoomConfig {
+                    lifecycle: voice_lifecycle.clone(),
+                    server: session.server.clone(),
+                    token: session.token.clone(),
+                    channel_id: channel.clone(),
+                };
+                use walkie_voice::p2p_room::spawn as spawn_voice;
+                let sender = tx.clone();
+                let pcm_room = room.clone();
+                let event_room = room.clone();
+                let lifetime = ui.lifetime.clone();
+                match spawn_voice(
+                    config,
+                    move |peer, samples| {
+                        if pcm_room.lock().unwrap().audio(sid, &peer, &samples) {
+                            platform::play_pcm(sid, peer, samples);
                         }
-                        Err(_) => {
-                            stop_audio();
-                            update(&ui, |w| {
-                                w.set_voice_status(
-                                    "Couldn't start voice. Check your server configuration.".into(),
-                                )
-                            });
+                    },
+                    move |event| {
+                        if lifetime.stopped() {
+                            return;
                         }
+                        if matches!(event, walkie_voice::VoiceStatus::Disconnected) {
+                            platform::shutdown_voice(sid);
+                            platform::stop_audio(lifetime_id, sid);
+                        }
+                        event_room.lock().unwrap().event(sid, &event);
+                        if !matches!(event, walkie_voice::VoiceStatus::PeerMuted(_, _)) {
+                            let _ = sender.send(Command::VoiceEvent(sid, event));
+                        }
+                    },
+                ) {
+                    Ok(handle) => {
+                        if !platform::install_voice(
+                            lifetime_id,
+                            sid,
+                            name.into(),
+                            Some(handle.clone()),
+                            mic.clone(),
+                        ) {
+                            handle.shutdown();
+                            teardown_voice(
+                                &ui,
+                                &mut voice,
+                                "Voice stopped before joining. Tap Join voice to retry.",
+                            );
+                            continue;
+                        }
+                        room.lock().unwrap().handle = Some(handle.clone());
+                        voice.handle = Some(handle);
+                        voice.voice_status_text = "Connecting…".into();
+                        voice.sync(&ui);
                     }
+                    Err(_) => teardown_voice(
+                        &ui,
+                        &mut voice,
+                        "Couldn't start voice. Check your server configuration.",
+                    ),
                 }
             }
             Ok(Command::VoiceEvent(id, event)) => {
-                if id != generation {
+                if !voice.matches(id) {
                     continue;
                 }
                 use walkie_voice::VoiceStatus::*;
-                let msg = match event {
+                voice.voice_status_text = match event {
                     Connecting => "Connecting…".into(),
                     Connected => "Room joined — waiting for peers".into(),
                     PeerJoined(_) => "Voice connected".into(),
@@ -1335,58 +1494,48 @@ fn worker(
                     PeerMuted(_, _) => continue,
                     Error(e) => e,
                     Disconnected => {
-                        if let Some(handle) = voice.take() {
-                            handle.shutdown();
-                        }
-                        stop_audio();
-                        install_voice(None, mic.clone());
-                        mic.store(false, Ordering::Relaxed);
-                        update(&ui, |w| {
-                            w.set_in_voice(false);
-                            w.set_mic_on(false);
-                        });
-                        "Voice disconnected. Tap Join voice to reconnect.".into()
+                        teardown_voice(
+                            &ui,
+                            &mut voice,
+                            "Voice disconnected. Tap Join voice to reconnect.",
+                        );
+                        continue;
                     }
                 };
-                update(&ui, move |w| w.set_voice_status(msg.into()));
+                voice.sync(&ui);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(v) = voice {
-                    v.shutdown();
-                }
-                stop_audio();
+            Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                teardown_voice(&ui, &mut voice, MUTED_START);
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if ui.lifetime.stopped() {
+            continue;
         }
         if !session.token.is_empty() && last_poll.elapsed() >= Duration::from_secs(2) {
             last_poll = Instant::now();
             match api(&client, &session, "/api/state", None) {
                 Ok(value) => {
                     if let Ok(next) = serde_json::from_value::<State>(value) {
-                        if voice.is_some()
-                            && !next
-                                .channels
-                                .iter()
-                                .any(|c| c.id == channel && c.kind == "voice")
-                        {
-                            generation += 1;
-                            room.lock().unwrap().reset(generation);
-                            if let Some(handle) = voice.take() {
-                                handle.shutdown();
+                        if voice.handle.is_some() {
+                            match voice_name(&next, &channel) {
+                                None => {
+                                    teardown_voice(&ui, &mut voice, ROOM_GONE);
+                                    status(&ui, "Channels updated.");
+                                }
+                                Some(name) if Some(name) != voice_name(&state, &channel) => {
+                                    platform::update_voice_room_name(
+                                        lifetime_id,
+                                        voice.voice_session_id,
+                                        name,
+                                    );
+                                }
+                                _ => {}
                             }
-                            mic.store(false, Ordering::Relaxed);
-                            stop_audio();
-                            install_voice(None, mic.clone());
-                            update(&ui, |w| {
-                                w.set_in_voice(false);
-                                w.set_mic_on(false);
-                                w.set_voice_status("This room is no longer available.".into());
-                                w.set_status("Channels updated.".into());
-                            });
                         }
                         state = next;
-                        let _ = save(&cache_path, &state);
+                        let _ = save(&ui.lifetime, &cache_path, &state);
                         render(&ui, &state, &mut channel);
                         update(&ui, |w| {
                             let current = w.get_status();
@@ -1407,9 +1556,6 @@ fn worker(
                             &mut admin_message_channel,
                             &mut pending,
                             &mut voice,
-                            &mut generation,
-                            &room,
-                            &mic,
                             &session_path,
                             &cache_path,
                             &pending_path,
@@ -1426,37 +1572,27 @@ fn worker(
 
 #[allow(clippy::too_many_arguments)]
 fn force_sign_out(
-    ui: &slint::Weak<AppWindow>,
+    ui: &WorkerUi,
     session: &mut Session,
     state: &mut State,
     admin_state: &mut admin::AdminState,
     admin_message_channel: &mut String,
     pending: &mut Option<Pending>,
-    voice: &mut Option<walkie_voice::VoiceHandle>,
-    generation: &mut u64,
-    room: &RoomState,
-    mic: &Arc<AtomicBool>,
+    voice: &mut WorkerVoice,
     session_path: &PathBuf,
     cache_path: &PathBuf,
     pending_path: &PathBuf,
     reason: &str,
 ) {
-    *generation += 1;
-    room.lock().unwrap().reset(*generation);
-    if let Some(v) = voice.take() {
-        v.shutdown();
-    }
-    stop_audio();
-    install_voice(None, mic.clone());
-    mic.store(false, Ordering::Relaxed);
+    teardown_voice(ui, voice, MUTED_START);
     *session = Session::default();
     *state = State::default();
     *admin_state = admin::AdminState::default();
     admin_message_channel.clear();
     *pending = None;
-    let _ = save(session_path, session);
-    let _ = save(cache_path, state);
-    let _ = save(pending_path, pending);
+    let _ = save(&ui.lifetime, session_path, session);
+    let _ = save(&ui.lifetime, cache_path, state);
+    let _ = save(&ui.lifetime, pending_path, pending);
     let reason = reason.to_owned();
     update(ui, move |w| {
         w.set_connected(false);
@@ -1480,16 +1616,13 @@ fn force_sign_out(
 #[allow(clippy::too_many_arguments)]
 fn handle_admin_error(
     error: &ApiError,
-    ui: &slint::Weak<AppWindow>,
+    ui: &WorkerUi,
     session: &mut Session,
     state: &mut State,
     admin_state: &mut admin::AdminState,
     admin_message_channel: &mut String,
     pending: &mut Option<Pending>,
-    voice: &mut Option<walkie_voice::VoiceHandle>,
-    generation: &mut u64,
-    room: &RoomState,
-    mic: &Arc<AtomicBool>,
+    voice: &mut WorkerVoice,
     session_path: &PathBuf,
     cache_path: &PathBuf,
     pending_path: &PathBuf,
@@ -1503,9 +1636,6 @@ fn handle_admin_error(
             admin_message_channel,
             pending,
             voice,
-            generation,
-            room,
-            mic,
             session_path,
             cache_path,
             pending_path,
@@ -1529,6 +1659,83 @@ fn handle_admin_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_reset_mutes_and_rejects_stale_commands_across_rejoins_and_lifetimes() {
+        let mic = Arc::new(AtomicBool::new(true));
+        let room = RoomState::default();
+        let mut voice = WorkerVoice::new(mic.clone(), room.clone());
+        assert!(!voice.matches(0));
+        let first = voice.begin();
+        assert!(voice.matches(first));
+        assert!(!mic.load(Ordering::Relaxed));
+        mic.store(true, Ordering::Relaxed);
+        assert_eq!(voice.reset(ROOM_GONE), first);
+        assert_eq!(voice.voice_status_text, ROOM_GONE);
+        assert!(!mic.load(Ordering::Relaxed));
+        assert!(!voice.matches(first));
+        assert!(!room.lock().unwrap().audio(first, "peer", &[1; 320]));
+        let second = voice.begin();
+        assert!(second > first);
+        assert!(!voice.matches(first));
+        assert!(voice.matches(second));
+        let mut replacement = WorkerVoice::new(Arc::default(), RoomState::default());
+        assert!(replacement.begin() > second);
+        assert!(!replacement.matches(second));
+    }
+
+    #[test]
+    fn stopped_worker_cannot_overwrite_replacement_credentials() {
+        let previous = Lifetime::new();
+        let current = Lifetime::new();
+        assert!(current.id > previous.id);
+        let file = std::env::temp_dir().join(format!("walkie-{}.json", uuid::Uuid::new_v4()));
+        previous.shutdown_flag.store(true, Ordering::Relaxed);
+        save(&current, &file, &"current").unwrap();
+        assert!(save(&previous, &file, &"stale").is_err());
+        assert_eq!(load::<String>(&file), "current");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn android_start_results_distinguish_permission_from_other_failures() {
+        use AudioStartStatus::*;
+        let codes = [
+            Ok,
+            PermissionRequested,
+            NotForeground,
+            FgsDenied,
+            AudioFailed,
+            Cancelled,
+        ];
+        for (code, expected) in codes.into_iter().enumerate() {
+            let result = AudioStartStatus::from_code(code as i32);
+            assert_eq!(result, expected);
+            let error = result.error();
+            assert_eq!(error.is_none(), code == 0);
+            assert_eq!(
+                error.is_some_and(|message| message.contains("Allow microphone")),
+                code == 1
+            );
+        }
+    }
+
+    #[test]
+    fn voice_name_tracks_renames_and_rejects_missing_or_text_channels() {
+        let mut state = State::default();
+        state.channels.push(Channel {
+            id: "v".into(),
+            name: "Room".into(),
+            kind: "voice".into(),
+        });
+        assert_eq!(voice_name(&state, "v"), Some("Room"));
+        state.channels[0].name = "Games".into();
+        assert_eq!(voice_name(&state, "v"), Some("Games"));
+        state.channels[0].kind = "text".into();
+        assert_eq!(voice_name(&state, "v"), None);
+        state.channels.clear();
+        assert_eq!(voice_name(&state, "v"), None);
+    }
+
     #[test]
     fn dynamic_channel_selection_survives_rename_and_recovers_from_archive() {
         let channels = vec![

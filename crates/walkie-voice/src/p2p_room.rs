@@ -118,10 +118,72 @@ impl LocalRoutes {
 struct Leave<'a> {
     session_id: &'a str,
 }
+// Sample both clocks before sending the request. Tokio timers use monotonic
+// time, which stops during suspend on Android and Linux.
+fn boottime_now() -> Duration {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts is a writable timespec and only read on success.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+struct LeaseClock {
+    instant: Instant,
+    boot: Duration,
+}
+
+impl LeaseClock {
+    fn now() -> Self {
+        Self {
+            instant: Instant::now(),
+            boot: boottime_now(),
+        }
+    }
+
+    fn deadline(self, seconds: u64) -> Lease {
+        let ttl = Duration::from_secs(seconds);
+        Lease {
+            until: self.instant + ttl,
+            boot_until: self.boot + ttl,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    until: Instant,
+    boot_until: Duration,
+}
+impl Lease {
+    fn valid_at(self, now: LeaseClock) -> bool {
+        now.instant < self.until && now.boot < self.boot_until
+    }
+
+    fn wake_at(self, now: LeaseClock) -> Instant {
+        self.until
+            .min(now.instant + self.boot_until.saturating_sub(now.boot))
+    }
+
+    fn valid(self) -> bool {
+        self.valid_at(LeaseClock::now())
+    }
+}
+
 struct Authorization {
     endpoint: String,
     identity: String,
-    until: Instant,
+    lease: Lease,
     generation: u64,
 }
 type Roster = Arc<Mutex<HashMap<String, Authorization>>>;
@@ -153,6 +215,26 @@ impl Drop for Slot {
     }
 }
 
+fn run_worker(
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+    status: StatusCallback,
+    room: impl Future<Output = Result<()>>,
+) {
+    match &runtime {
+        Ok(runtime) => {
+            status(VoiceStatus::Connecting);
+            if runtime.block_on(room).is_err() {
+                // Never surface raw HTTP/QUIC errors (URLs and credentials).
+                status(VoiceStatus::Error(
+                    "Voice stopped. Check your connection and room access, then rejoin.".into(),
+                ));
+            }
+        }
+        Err(_) => status(VoiceStatus::Error("Cannot start voice runtime".into())),
+    }
+    status(VoiceStatus::Disconnected);
+}
+
 pub fn spawn(
     config: RoomConfig,
     on_pcm: impl Fn(String, Vec<i16>) + Send + Sync + 'static,
@@ -169,39 +251,17 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("walkie-p2p-room".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => {
-                    status(VoiceStatus::Error("Cannot start voice runtime".into()));
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                status(VoiceStatus::Connecting);
-                if run(
-                    config,
-                    base,
-                    pcm_rx,
-                    muted_rx,
-                    stop_rx,
-                    changes,
-                    pcm,
-                    status.clone(),
-                )
-                .await
-                .is_err()
-                {
-                    // Never surface raw HTTP/QUIC errors (URLs and credentials).
-                    status(VoiceStatus::Error(
-                        "Voice stopped. Check your connection and room access, then rejoin.".into(),
-                    ));
-                }
-                status(VoiceStatus::Disconnected);
-            });
+                .build();
+            run_worker(
+                runtime,
+                status.clone(),
+                run(
+                    config, base, pcm_rx, muted_rx, stop_rx, changes, pcm, status,
+                ),
+            );
         })?;
     Ok(VoiceHandle {
         network_change,
@@ -444,11 +504,11 @@ fn apply_snapshot(
     snapshot: Snapshot,
     own: &str,
     channel: &str,
-    started: Instant,
+    started: LeaseClock,
     roster: &Roster,
     slots: &mut HashMap<String, Slot>,
     status: &StatusCallback,
-) -> Result<Instant> {
+) -> Result<Lease> {
     ensure!(
         snapshot.transport == "p2p-direct"
             && snapshot.room_id == channel
@@ -460,6 +520,8 @@ fn apply_snapshot(
         snapshot.lease_seconds == 30 && snapshot.expires_at >= 30 && snapshot.peers.len() <= 3,
         "invalid signaling lease or room size"
     );
+    let lease = started.deadline(30);
+    ensure!(lease.valid(), "stale signaling snapshot");
     let mut next = HashMap::new();
     let mut offers = HashMap::new();
     let mut endpoints = HashSet::new();
@@ -479,8 +541,8 @@ fn apply_snapshot(
             .expires_at
             .saturating_sub(snapshot.expires_at - 30)
             .min(30);
-        let until = started + Duration::from_secs(ttl);
-        if until <= Instant::now() {
+        let peer_lease = started.deadline(ttl);
+        if !peer_lease.valid() {
             continue;
         }
         let generation = roster
@@ -490,7 +552,7 @@ fn apply_snapshot(
             .filter(|auth| {
                 auth.endpoint == remote.endpoint_id
                     && auth.identity == remote.identity
-                    && auth.until > Instant::now()
+                    && auth.lease.valid()
             })
             .map(|auth| auth.generation)
             .unwrap_or_else(next_generation);
@@ -499,7 +561,7 @@ fn apply_snapshot(
             Authorization {
                 endpoint: remote.endpoint_id.clone(),
                 identity: remote.identity.clone(),
-                until,
+                lease: peer_lease,
                 generation,
             },
         );
@@ -559,7 +621,7 @@ fn apply_snapshot(
         }
         slot.remote = remote;
     }
-    Ok(started + Duration::from_secs(30))
+    Ok(lease)
 }
 
 fn schedule(
@@ -604,17 +666,19 @@ fn schedule(
                     remote_offer,
                     move |_, samples| {
                         let guard = pcm_roster.lock().unwrap();
-                        if let Some(auth) = guard.get(&pcm_id).filter(|auth| {
-                            auth.generation == expected && auth.until > Instant::now()
-                        }) {
+                        if let Some(auth) = guard
+                            .get(&pcm_id)
+                            .filter(|auth| auth.generation == expected && auth.lease.valid())
+                        {
                             pcm(auth.identity.clone(), samples);
                         }
                     },
                     move |event| {
                         let guard = roster.lock().unwrap();
-                        if let Some(auth) = guard.get(&status_id).filter(|auth| {
-                            auth.generation == expected && auth.until > Instant::now()
-                        }) {
+                        if let Some(auth) = guard
+                            .get(&status_id)
+                            .filter(|auth| auth.generation == expected && auth.lease.valid())
+                        {
                             match event {
                                 VoiceStatus::PeerJoined(_) => {
                                     status(VoiceStatus::PeerJoined(auth.identity.clone()))
@@ -780,7 +844,7 @@ async fn run(
                 }
             }
         }
-        let started = Instant::now();
+        let started = LeaseClock::now();
         log::info!("joining voice with {} IP candidates, {}", local.addresses.len(), peer.home_relay_status_summary());
         let join_body = Join {
             channel_id: &config.channel_id,
@@ -788,7 +852,7 @@ async fn run(
             routes: local.clone(),
             capabilities: ["iroh-relay-v1"],
         };
-        release_after = started + Duration::from_secs(34);
+        release_after = started.instant + Duration::from_secs(34);
         let joined: Snapshot = tokio::select! {
             _ = stop.changed() => return Ok(()),
             result = request(&client, &base, &config.token, "api/voice/p2p/join", &join_body) => result?,
@@ -801,19 +865,26 @@ async fn run(
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let now = LeaseClock::now();
+            ensure!(lease.valid_at(now), "signaling lease expired");
+            let mut next_expiry = lease.wake_at(now);
+            {
+                let mut guard = roster.lock().unwrap();
+                guard.retain(|_, auth| {
+                    if !auth.lease.valid_at(now) { return false; }
+                    next_expiry = next_expiry.min(auth.lease.wake_at(now));
+                    true
+                });
+            }
+            slots.retain(|id, slot| {
+                let keep = roster.lock().unwrap().contains_key(id);
+                if !keep { status(VoiceStatus::PeerLeft(slot.remote.identity.clone())); }
+                keep
+            });
             schedule(&peer, &roster, &mut slots, &mut pairs, &callback, &status)?;
-            let next_expiry = roster.lock().unwrap().values().map(|auth| auth.until).min().unwrap_or(lease).min(lease);
             tokio::select! {
                 _ = stop.changed() => break,
-                _ = tokio::time::sleep_until(next_expiry) => {
-                    ensure!(Instant::now() < lease, "signaling lease expired");
-                    roster.lock().unwrap().retain(|_, auth| auth.until > Instant::now());
-                    slots.retain(|id, slot| {
-                        let keep = roster.lock().unwrap().contains_key(id);
-                        if !keep { status(VoiceStatus::PeerLeft(slot.remote.identity.clone())); }
-                        keep
-                    });
-                },
+                _ = tokio::time::sleep_until(next_expiry) => continue,
                 _ = network_change.notified() => {
                     tokio::select! {
                         _ = stop.changed() => break,
@@ -823,6 +894,7 @@ async fn run(
                     tick.reset_immediately();
                 },
                 _ = tick.tick(), if polls.is_empty() => {
+                    ensure!(lease.valid(), "signaling lease expired");
                     let current = LocalRoutes::current(&peer, &allowed);
                     if current != local {
                         for slot in slots.values_mut() { slot.reset(); }
@@ -844,7 +916,7 @@ async fn run(
                             let (client, base, token) = (client.clone(), base.clone(), config.token.clone());
                             let body = PollWithdraw { session_id: session.clone(), withdraw: true };
                             polls.spawn(async move {
-                                let started = Instant::now();
+                                let started = LeaseClock::now();
                                 let response = request::<Snapshot, _>(
                                     &client, &base, &token, "api/voice/p2p/poll", &body
                                 ).await;
@@ -858,7 +930,7 @@ async fn run(
                     let body = Poll { session_id: session.clone(), routes: local.clone() };
                     release_after = Instant::now() + Duration::from_secs(34);
                     polls.spawn(async move {
-                        let started = Instant::now();
+                        let started = LeaseClock::now();
                         let response = request::<Snapshot, _>(
                             &client, &base, &token, "api/voice/p2p/poll", &body
                         ).await;
@@ -867,7 +939,7 @@ async fn run(
                 },
                 Some(result) = polls.join_next(), if !polls.is_empty() => {
                     let (started, is_withdraw, snapshot) = result?;
-                    ensure!(Instant::now() < lease, "signaling lease expired");
+                    ensure!(lease.valid(), "signaling lease expired");
                     match snapshot {
                         Ok(_) if is_withdraw => withdrawal.finish_withdraw(true),
                         Ok(snapshot) => {
@@ -889,21 +961,31 @@ async fn run(
                     }
                 },
                 Some(result) = pairs.join_next_with_id(), if !pairs.is_empty() => {
-                    finish_pair(&mut slots, result, *muted.borrow(), &status);
+                    // Release the watch read guard before callbacks take client locks.
+                    let value = *muted.borrow();
+                    finish_pair(&mut slots, result, value, &status);
                 },
                 changed = muted.changed() => {
+                    ensure!(lease.valid(), "signaling lease expired");
                     if changed.is_err() { break; }
                     let value = *muted.borrow_and_update();
                     pcm.borrow_and_update();
-                    for slot in slots.values() { if let Some(call) = &slot.call { call.handle.set_muted(value); } }
+                    let guard = roster.lock().unwrap();
+                    for (id, slot) in &slots {
+                        if guard.get(id).is_some_and(|auth| auth.lease.valid()) && let Some(call) = &slot.call {
+                            call.handle.set_muted(value);
+                        }
+                    }
                 },
                 changed = pcm.changed() => {
+                    ensure!(lease.valid(), "signaling lease expired");
                     if changed.is_err() { break; }
                     let frame = pcm.borrow_and_update().clone();
-                    if !*muted.borrow() && let Some(frame) = frame {
+                    let transmitting = !*muted.borrow();
+                    if transmitting && let Some(frame) = frame {
                         let guard = roster.lock().unwrap();
                         for (id, slot) in &slots {
-                            if guard.get(id).is_some_and(|auth| auth.until > Instant::now()) && let Some(call) = &slot.call {
+                            if guard.get(id).is_some_and(|auth| auth.lease.valid()) && let Some(call) = &slot.call {
                                 let _ = call.handle.pcm.send(Some(frame.clone()));
                             }
                         }
@@ -944,6 +1026,41 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_exit_before_runtime_still_disconnects_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status: StatusCallback = Arc::new(move |s| tx.send(s).unwrap());
+        run_worker(Err(std::io::Error::other("test")), status, async {
+            panic!("room must not run after runtime startup failure")
+        });
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            vec![
+                VoiceStatus::Error("Cannot start voice runtime".into()),
+                VoiceStatus::Disconnected
+            ]
+        );
+    }
+
+    #[test]
+    fn suspend_expires_peer_then_room_without_monotonic_progress() {
+        let start = LeaseClock::now();
+        assert!(boottime_now() >= start.boot);
+        let peer = start.deadline(5);
+        let room = start.deadline(30);
+        let mut wake = start;
+        wake.boot += Duration::from_secs(5);
+        assert!(!peer.valid_at(wake));
+        assert!(room.valid_at(wake));
+        assert_eq!(room.wake_at(wake), start.instant + Duration::from_secs(25));
+        wake.boot += Duration::from_secs(26);
+        assert!(!room.valid_at(wake));
+        assert!(!room.valid_at(LeaseClock {
+            instant: room.until,
+            ..start
+        }));
+    }
 
     #[tokio::test]
     async fn cancelled_queued_rejoin_never_starts_network_work() {
@@ -1039,7 +1156,7 @@ mod tests {
                 state,
                 &own,
                 "voice",
-                Instant::now(),
+                LeaseClock::now(),
                 &roster,
                 slots,
                 &status,
@@ -1105,7 +1222,7 @@ mod tests {
             state,
             &own,
             "voice",
-            Instant::now(),
+            LeaseClock::now(),
             &roster,
             &mut slots,
             &status,
@@ -1196,7 +1313,7 @@ mod tests {
                 state,
                 &own,
                 "voice",
-                Instant::now(),
+                LeaseClock::now(),
                 &roster,
                 slots,
                 &status,
@@ -1258,7 +1375,7 @@ mod tests {
         let status: StatusCallback = Arc::new(move |event| capture.lock().unwrap().push(event));
         let own = "a".repeat(32);
         let remote = "b".repeat(32);
-        let started = Instant::now();
+        let started = LeaseClock::now();
         apply_snapshot(
             &AllowedRelays::default(),
             snapshot(),
@@ -1323,7 +1440,7 @@ mod tests {
         let mut slots = HashMap::new();
         let status: StatusCallback = Arc::new(|_| {});
         let own = "a".repeat(32);
-        let started = Instant::now();
+        let started = LeaseClock::now();
         let mut expired = snapshot();
         expired.peers[0].expires_at = 1000;
         apply_snapshot(
@@ -1352,8 +1469,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            roster.lock().unwrap()[&"b".repeat(32)].until,
-            started + Duration::from_secs(5)
+            roster.lock().unwrap()[&"b".repeat(32)].lease.until,
+            started.instant + Duration::from_secs(5)
         );
         let mut excessive = snapshot();
         excessive.lease_seconds = 3600;

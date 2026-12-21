@@ -407,7 +407,7 @@ async fn dispatch_incoming(
 }
 
 /// Keep this owner alive while using cloned audio handles. Dropping it stops
-/// media, including when the app leaves/backgrounds or a test fails.
+/// media, including when the app leaves voice or a test fails.
 pub struct Call {
     pub handle: VoiceHandle,
     connection: iroh::endpoint::Connection,

@@ -65,9 +65,13 @@ two seconds. The server returns the latest 100 messages; the app caches them loc
 Pending sends keep their idempotency key across retries/restarts to avoid duplicate messages.
 
 **Voice flow:** authenticated HTTPS discovery provides short-lived peer membership.
-Each pair exchanges end-to-end encrypted MoQ audio over peer-authenticated QUIC. Microphones start muted and
-leaving or backgrounding ends voice. Audio is currently 16 kHz mono PCM in 20 ms
-frames, not Opus. Membership renews without reconnecting or changing the microphone state.
+Each pair exchanges end-to-end encrypted MoQ audio over peer-authenticated QUIC.
+In Walkie 1.3.2 for Android (code 13), join with the app open. The microphone
+starts muted.
+Switching apps or locking the screen keeps the room and your current mic setting.
+Use the ongoing notification to return, mute, unmute or leave. If notifications
+are disabled, reopen Walkie to use those controls. Swiping away the task ends voice.
+Audio uses 16 kHz mono PCM in 20 ms frames. Membership renews without reconnecting or changing the microphone state.
 The server supplies peer identities. The relay sees endpoint IDs, timing and
 traffic volume while audio remains encrypted between peers.
 Cross-network phone acceptance remains pending; see [P2P status](docs/voice.md).
@@ -127,7 +131,7 @@ Existing random codes remain valid under their original rules. Enrollment is rat
 The random `WALKIE_INVITE` above is the bootstrap invite; parent-generated codes
 use the phrase format automatically, without requiring an APK update.
 
-Walkie is not a replacement for parental judgment. Microphone starts muted; voice currently ends when the app is backgrounded. Use headphones while testing. Transport encryption is not end-to-end encryption against a compromised identity-discovery server.
+Walkie is not a replacement for parental judgment. **A live mic stays live when you switch apps or lock the phone.** Mute or leave before a private conversation. Use headphones while testing. Transport encryption is not end-to-end encryption against a compromised identity-discovery server.
 
 ## Development
 
