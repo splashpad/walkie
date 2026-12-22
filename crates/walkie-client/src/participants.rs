@@ -13,7 +13,7 @@ struct Peer {
 }
 #[derive(Default)]
 pub struct Participants {
-    generation: u64,
+    pub generation: u64,
     connected: bool,
     peers: BTreeMap<String, Peer>,
     pub members: Vec<Member>,
@@ -28,16 +28,12 @@ impl Participants {
         self.handle = None;
     }
     pub fn event(&mut self, generation: u64, event: &VoiceStatus) {
-        if generation != self.generation {
+        if generation == 0 || generation != self.generation {
             return;
         }
         match event {
             VoiceStatus::Connected => self.connected = true,
-            VoiceStatus::Disconnected => {
-                self.connected = false;
-                self.peers.clear();
-                self.handle = None;
-            }
+            VoiceStatus::Disconnected => self.reset(0),
             VoiceStatus::PeerJoined(id) => {
                 if self.peers.len() < 32 {
                     self.peers.entry(id.clone()).or_default();
@@ -57,15 +53,16 @@ impl Participants {
             _ => {}
         }
     }
-    pub fn audio(&mut self, generation: u64, id: &str, samples: &[i16]) {
-        if generation != self.generation {
-            return;
+    pub fn audio(&mut self, generation: u64, id: &str, samples: &[i16]) -> bool {
+        if generation == 0 || generation != self.generation {
+            return false;
         }
         if let Some(peer) = self.peers.get_mut(id) {
             if walkie_voice::is_speech(samples) {
                 peer.active = Some(Instant::now());
             }
         }
+        true
     }
     pub fn rows(&self, mic: bool) -> Vec<VoiceParticipant> {
         if !self.connected {
@@ -166,15 +163,21 @@ mod tests {
         p.event(2, &VoiceStatus::Connected);
         p.event(2, &VoiceStatus::PeerJoined(id.clone()));
         assert_eq!(p.rows(false).len(), 2);
-        p.audio(2, &id, &[1000; 320]);
+        assert!(!p.audio(1, &id, &[1000; 320]));
+        assert!(!p.rows(false)[1].speaking);
+        assert!(p.audio(2, &id, &[1000; 320]));
         assert!(p.rows(false)[1].speaking);
         p.peers.get_mut(&id).unwrap().active = Some(Instant::now() - Duration::from_secs(1));
         assert!(!p.rows(false)[1].speaking);
         p.event(2, &VoiceStatus::PeerMuted(id.clone(), true));
         assert!(p.rows(false)[1].muted);
-        p.event(2, &VoiceStatus::PeerLeft(id));
+        p.event(2, &VoiceStatus::PeerLeft(id.clone()));
         assert_eq!(p.rows(false).len(), 1);
+        p.event(2, &VoiceStatus::Disconnected);
+        assert!(!p.audio(2, &id, &[1000; 320]));
+        assert!(!p.audio(0, &id, &[1000; 320]));
         p.reset(3);
+        assert!(!p.audio(2, &id, &[1000; 320]));
         assert!(p.rows(false).is_empty());
     }
     #[test]

@@ -15,10 +15,12 @@ docker run --rm \
   walkie-android
 ```
 
-Android 1.3.1 (code 12) uses the existing `io.splashpad.walkie` package.
+Android 1.3.2 (code 13) uses the existing `io.splashpad.walkie` package.
+It targets SDK 35, compiles against SDK 36 and supports API 26 and later.
+The microphone foreground service and notification controls use framework APIs.
 Voice uses end-to-end encrypted peer QUIC with IPv4/IPv6 and automatic fallback
 through the authenticated `/iroh/` gateway. Check that
-`cargo tree -p walkie-client -e features` excludes the iroh relay server feature.
+`cargo tree --locked -p walkie-client --target aarch64-linux-android -e features` excludes `walkie-relay` and the iroh relay server feature.
 Host tests need Python 3.11+ for isolated signaling and V3 relay tests.
 Build the separate gateway image with
 `docker build -t walkie-server:test -f Dockerfile.server .`.
@@ -26,6 +28,8 @@ See [server setup](server.md) for relay configuration and metadata visibility.
 
 Output: `artifacts/walkie-arm64-debug.apk`. Preserve the `walkie-debug-signing`
 volume so test updates retain the same signature. The keystore is never committed.
+For isolated verification, omit the signing volume and let Docker discard
+the container-local debug keystore. Do not use that APK for upgrade testing.
 CI provides downloadable APK artifacts, not production-signed releases; ephemeral
 CI signing keys can require uninstalling an earlier CI APK before installation.
 
@@ -38,6 +42,7 @@ Checks:
 ```sh
 python3 -m unittest discover -s server -p 'test_*.py'
 cargo test --locked --workspace
+cargo fmt --check
 ```
 
 ## Headless emulator validation

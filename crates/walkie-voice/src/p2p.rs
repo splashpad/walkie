@@ -2,6 +2,7 @@
 //! Exchange public offers through a trusted channel: an offer's key is the peer
 //! you authorize, not merely a routing hint. No public discovery is enabled.
 use super::*;
+use crate::p2p_room::AuthGate;
 use iroh::Watcher;
 use moq_native::iroh::web_transport_iroh;
 use std::net::SocketAddr;
@@ -210,6 +211,16 @@ impl Peer {
         on_pcm: impl Fn(String, Vec<i16>) + Send + Sync + 'static,
         on_status: impl Fn(VoiceStatus) + Send + Sync + 'static,
     ) -> Result<Call> {
+        self.pair_authorized(remote, None, on_pcm, on_status).await
+    }
+
+    pub(crate) async fn pair_authorized(
+        &self,
+        remote: Offer,
+        gate: Option<Arc<AuthGate>>,
+        on_pcm: impl Fn(String, Vec<i16>) + Send + Sync + 'static,
+        on_status: impl Fn(VoiceStatus) + Send + Sync + 'static,
+    ) -> Result<Call> {
         ensure!(remote.id != self.endpoint.id(), "cannot pair with self");
         ensure!(
             self.deadline
@@ -322,13 +333,14 @@ impl Peer {
         let task_conn = connection.clone();
         let deadline = self.deadline;
         let peer = expected.to_string();
+        let media_gate = gate.clone();
         let task = tokio::spawn(async move {
             // Retain the local broadcast for the whole call. Never re-publish a
             // remote origin: each connection is peer-to-peer, not a mini-relay.
             let _broadcast = broadcast;
             status(VoiceStatus::Connected);
             tokio::select! {
-                result = media(session, announced, track, presence, pcm_rx, muted_rx, peer.clone(), on_pcm, status.clone()) => {
+                result = media(media_gate, session, announced, track, presence, pcm_rx, muted_rx, peer.clone(), on_pcm, status.clone()) => {
                     if result.is_err() { status(VoiceStatus::Error("P2P media connection ended".into())); }
                 }
                 _ = stop_rx.changed() => {}
@@ -340,6 +352,7 @@ impl Peer {
             status(VoiceStatus::Disconnected);
         });
         let call = Call {
+            gate,
             handle,
             connection,
             task,
@@ -407,8 +420,9 @@ async fn dispatch_incoming(
 }
 
 /// Keep this owner alive while using cloned audio handles. Dropping it stops
-/// media, including when the app leaves/backgrounds or a test fails.
+/// media, including when the app leaves voice or a test fails.
 pub struct Call {
+    gate: Option<Arc<AuthGate>>,
     pub handle: VoiceHandle,
     connection: iroh::endpoint::Connection,
     task: tokio::task::JoinHandle<()>,
@@ -416,6 +430,12 @@ pub struct Call {
     _lease: ConnectionLease,
 }
 impl Call {
+    pub(crate) fn apply_room_mute(&self, muted: bool) -> bool {
+        self.gate
+            .as_ref()
+            .is_some_and(|gate| gate.authorized(|| self.handle.set_muted(muted)).is_some())
+    }
+
     /// Reports the CURRENT selected path, not whether a direct path merely exists.
     /// Direct over a Tailscale IP may itself ride DERP; this cannot detect that.
     pub fn route(&self) -> Route {
@@ -452,8 +472,25 @@ async fn room_check(conn: &iroh::endpoint::Connection, room: &str, dialer: bool)
     Ok(())
 }
 
+// Standalone trusted pairs have no signaling lease. Room pairs always
+// carry the same gate from handshake through the final synchronous write.
+pub(crate) fn publish(
+    gate: Option<&AuthGate>,
+    track: &mut moq_net::TrackProducer,
+    frame: bytes::Bytes,
+) -> Result<()> {
+    if let Some(gate) = gate {
+        gate.authorized(|| track.write_frame(frame))
+            .context("peer authorization expired")??;
+    } else {
+        track.write_frame(frame)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn media(
+    gate: Option<Arc<AuthGate>>,
     session: moq_net::Session,
     mut announced: moq_net::OriginConsumer,
     mut track: moq_net::TrackProducer,
@@ -464,7 +501,11 @@ async fn media(
     on_pcm: PcmCallback,
     status: StatusCallback,
 ) -> Result<()> {
-    presence.write_frame(bytes::Bytes::from_static(&[1, 1]))?;
+    publish(
+        gate.as_deref(),
+        &mut presence,
+        bytes::Bytes::from_static(&[1, 1]),
+    )?;
     let mut receivers = tokio::task::JoinSet::new();
     let mut seen = false;
     loop {
@@ -475,12 +516,12 @@ async fn media(
                 let value = *muted.borrow_and_update();
                 // Never leak a pre-mute sample when subsequently unmuting.
                 pcm.borrow_and_update();
-                presence.write_frame(bytes::Bytes::from(vec![1, u8::from(value)]))?;
+                publish(gate.as_deref(), &mut presence, bytes::Bytes::from(vec![1, u8::from(value)]))?;
             }
             result = pcm.changed() => {
                 if result.is_err() { break; }
                 let frame = pcm.borrow_and_update().clone();
-                if !*muted.borrow() && let Some(frame) = frame { track.write_frame(frame)?; }
+                if !*muted.borrow() && let Some(frame) = frame { publish(gate.as_deref(), &mut track, frame)?; }
             }
             item = announced.announced() => {
                 let Some((path, broadcast)) = item else { break; };

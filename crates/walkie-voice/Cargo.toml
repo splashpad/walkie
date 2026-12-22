@@ -25,3 +25,6 @@ name = "p2p_room_probe"
 
 [dev-dependencies]
 walkie-relay = { path = "../walkie-relay" }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

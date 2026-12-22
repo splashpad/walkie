@@ -406,6 +406,10 @@ export component AppWindow inherits Window {
     in-out property <string> parent-token;
     in-out property <string> display-name;
     in-out property <string> status: "";
+    in-out property <bool> save-pending: false;
+    private property <string> display-status: root.save-pending && !root.status.starts-with("Signed in, retrying")
+        ? "Signed in, retrying device save." + (root.status == "" ? "" : " " + root.status)
+        : root.status;
     in-out property <string> channel: "general";
     in-out property <string> channel-name;
     in-out property <string> channel-kind;
@@ -448,6 +452,8 @@ export component AppWindow inherits Window {
     in-out property <[MemberRow]> members;
     in-out property <[ChatMessage]> messages;
     in-out property <[VoiceParticipant]> participants;
+    in-out property <bool> logout-failed: false;
+    in-out property <bool> joining-voice: false;
     in-out property <bool> in-voice: false;
     in-out property <bool> mic-on: false;
     in-out property <string> voice-status: "Microphone starts muted.";
@@ -472,6 +478,7 @@ export component AppWindow inherits Window {
     callback delete-message(string);
     callback select-admin-message-channel(string);
     callback toggle-voice;
+    callback press-mic(bool);
     callback toggle-mic;
 
     // Keyboard geometry is reported in window coordinates by the mobile backend.
@@ -906,7 +913,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Rectangle {
+                    if root.display-status != "": Rectangle {
                         border-radius: 10px;
                         background: #1b2c34;
                         border-width: 1px;
@@ -914,12 +921,20 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             Text {
-                                text: root.status;
+                                text: root.display-status;
                                 color: #c7d5da;
                                 wrap: word-wrap;
                                 font-size: 13px;
                             }
                         }
+                    }
+
+                    if root.logout-failed: DangerPill {
+                        height: 48px;
+                        radius: 12px;
+                        text-size: 15px;
+                        label: "Retry sign out";
+                        clicked => { root.sign-out(); }
                     }
 
                     Rectangle { vertical-stretch: 1; min-height: 12px; }
@@ -1044,8 +1059,8 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #a3b5bc;
                         wrap: word-wrap;
                         font-size: 12px;
@@ -1061,7 +1076,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 12px;
                         Text {
-                            text: "Voice requires the app to stay open.";
+                            text: "Voice continues when you switch apps or lock your phone. Mute or leave to stop sharing audio.";
                             color: #8ba0aa;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -2130,8 +2145,8 @@ export component AppWindow inherits Window {
                         color: #a3b5bc;
                         wrap: word-wrap;
                     }
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #8ba0aa;
                         wrap: word-wrap;
                     }
@@ -2348,8 +2363,8 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.status != "": Text {
-                        text: root.status;
+                    if root.display-status != "": Text {
+                        text: root.display-status;
                         color: #8ba0aa;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -2526,7 +2541,9 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            for person in root.participants: Rectangle {
+                            if root.in-voice: VerticalLayout {
+                                spacing: 12px;
+                                for person in root.participants: Rectangle {
                                 height: 82px;
                                 border-radius: 14px;
                                 background: person.speaking
@@ -2643,6 +2660,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                                }
                             }
                         }
                     }
@@ -2743,6 +2761,11 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 mic-ta := TouchArea {
+                                    pointer-event(event) => {
+                                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                            root.press-mic(root.mic-on);
+                                        }
+                                    }
                                     clicked => { root.toggle-mic(); }
                                 }
                             }
@@ -2785,7 +2808,7 @@ export component AppWindow inherits Window {
                             height: 50px;
                             radius: 25px;
                             text-size: 15px;
-                            label: "Join voice";
+                            label: root.joining-voice ? "Cancel join" : "Join voice";
                             active: true;
                             clicked => { root.toggle-voice(); }
                         }

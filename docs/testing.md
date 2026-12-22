@@ -20,12 +20,59 @@ Use a private network / VPN and a self-hosted server with trusted HTTPS. Run tes
 5. Join voice; grant microphone permission when prompted, then join again.
    Microphone must start muted. Turn it on and confirm a second participant can
    hear you; check both directions with headphones.
-6. Mute and leave. Background the app while connected and verify audio stops.
-   Rejoin after returning. Voice is foreground-only, not a background call.
+6. Switch apps and lock the phone. Confirm playback continues and the current
+   mic setting persists. Leave from the notification and rejoin muted.
 7. Parent: create an invite, use it once, and remove a disposable member. That
    member must lose API access. Peer voice must disconnect on the next failed membership poll; other peers
    must remove it from their rosters. Test active audio, not just the UI.
 8. Sign out, force-stop/reopen, and verify the app stays signed out.
+
+## Background voice on physical devices
+
+Use two controlled accounts on separate phones with headphones. Record Android
+version, device, network, permissions and battery settings. Cover API 26–30,
+31–32 and 33+ where available, including a device running Android 15 or later.
+Verify actual audio with the other participant throughout.
+
+- **Permissions and startup.** On a fresh install, deny microphone access and
+  confirm no recording, room or service starts. Grant it and rejoin muted.
+  On Android 13+, verify microphone permission is requested on first join and
+  notification permission is requested once separately after service start.
+  Denying notifications must
+  neither cancel the join nor repeat the prompt. Granting them during a call
+  should expose current controls. Test a join delayed until after Home, failed
+  or delayed promotion beyond five seconds, cancellation during startup and
+  unavailable audio hardware. Check distinct errors and no orphan service.
+- **Background and lock.** Repeat muted and live. Press Home, open a game that
+  takes audio focus, lock for several minutes and return through the notification.
+  Check uninterrupted listening, expected transmission, a single task and room,
+  current mic label, participants and speaking indicators. Repeat after rotation
+  and rapid app switches. Check idle battery use and a 30-minute call separately.
+- **Privacy and controls.** With private content hidden, confirm the secure
+  lockscreen shows generic text without the room name. On API 31+, verify
+  locked Unmute requires authentication. Use Mute, Unmute and Leave while
+  backgrounded. Repeat the same action twice and replay old actions after
+  rejoining. Check the mic indicator, peer audio, current notification and UI.
+  Rename the room remotely and verify its new title without a reconnect.
+- **Audio changes.** Connect and remove wired, USB and Bluetooth headsets.
+  Check fallback to speaker and release of Walkie's routing after leaving.
+  Interrupt capture with a phone call or system mic restriction. On API 29+
+  verify system silencing is reported separately and preserves mute. Force
+  recording or playback failure and confirm teardown and a fresh muted join.
+- **Network and authorization.** Switch Wi-Fi to cellular and back while locked.
+  Interrupt signaling briefly and confirm media suspends until a fresh roster.
+  Suspend beyond the 30-second lease and verify no stale media on wake or
+  automatic rejoin. Revoke the member or archive the active room remotely.
+  Also archive it locally as a parent and verify immediate capture shutdown.
+- **Teardown and recovery.** Test Leave during a slow state request, channel
+  switch, sign-out including a credential write failure, swipe from Recents,
+  Activity destruction, service loss and process death. Verify recording,
+  playback, notification, foreground service and CPU/Wi-Fi locks disappear.
+  Inspect `adb shell dumpsys activity services io.splashpad.walkie`,
+  `adb shell dumpsys audio`, `adb shell dumpsys power` and `adb shell dumpsys wifi`.
+  Reopen and rejoin. Check for stale frames, late UI or credential changes,
+  duplicate rooms, crashes and main-thread stalls. A cold notification action
+  must never recreate a call.
 
 ## Current limits
 

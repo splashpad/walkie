@@ -60,6 +60,34 @@ to work in direct-only mode.
 PCM costs approximately 256 kbit/s per recipient per speaker before overhead;
 mesh fan-out increases upload and battery costs. Opus is separate follow-up work.
 
+## Android background voice
+
+Join from the visible app and grant microphone access. Tap **Join voice** again
+after the first microphone prompt. On Android 13 and later, Walkie asks once for
+notification access. Declining it can hide the ongoing controls. Voice still works
+and the same controls are available in the app.
+
+Every join starts muted. The microphone foreground service continues capture and
+playback across Home, app switches and screen lock. Muting stops transmission
+while the recorder stays open. Audio focus loss alone leaves the session intact.
+Walkie prefers a connected communication headset (via `setCommunicationDevice`
+on Android 12+ and wired/USB or Bluetooth SCO with automatic speaker fallback on
+Android 8–11) and otherwise requests the speaker. On Android
+10 and later, **Mic paused by system** indicates system silencing. It preserves
+the user's mute setting, so an unmuted mic can resume when the restriction ends.
+
+The notification opens the existing task and shows the room, mic state and
+explicit mute/unmute and leave actions. Its public version hides the room name.
+Unmute requires authentication on secure lockscreens on Android 12 and later.
+Leaving, changing channel, archiving the room, losing access, signing out,
+removing the task or destroying the Activity ends voice. Audio device failure
+also ends the session. Rejoin manually after recovery.
+
+On Android and Linux, room and peer deadlines use both monotonic time and
+`CLOCK_BOOTTIME`, sampled before each signaling request. Suspend counts toward
+expiry. Expired peers cannot send or receive fresh media until reauthorized.
+An expired room requires a new join even if a delayed poll arrives after wake.
+
 ## Build and test
 
 Use a development machine, never the production host:
@@ -109,7 +137,8 @@ Before declaring production acceptance:
 
 1. **Passed:** authenticated discovery/media with three synthetic peers.
 2. Build/install the APK; test joining, microphone permission, mute,
-   background/lock teardown and sustained microphone state on real phones.
+   background playback, screen lock, notification actions and teardown on real
+   phones using the [acceptance checklist](testing.md#background-voice-on-physical-devices).
 3. Two phones: same Wi-Fi, different Wi-Fi, cellular/Wi-Fi, then a blocked direct
    path. Verify relayed audio in both directions and recovery after a network change.
 4. Three physical phones and a sustained 30-minute call: every pair connected,
